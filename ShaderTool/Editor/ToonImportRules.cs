@@ -36,6 +36,9 @@ public class ToonImportRules : AssetPostprocessor
     private static List<Rule> cache;
     private static DateTime cacheTime;
 
+    // Fichier illisible (conflit Git mal resolu...) : les regles sont ignorees et le fichier n'est jamais reecrit
+    public static string LoadError { get; private set; }
+
     public static List<Rule> Rules
     {
         get
@@ -45,8 +48,19 @@ public class ToonImportRules : AssetPostprocessor
             if (cache == null || time != cacheTime)
             {
                 cacheTime = time;
-                cache = time == DateTime.MinValue ? new List<Rule>()
-                    : (JsonUtility.FromJson<RuleFile>(File.ReadAllText(FilePath)) ?? new RuleFile()).rules;
+                LoadError = null;
+                cache = new List<Rule>();
+                if (time != DateTime.MinValue)
+                {
+                    // Une erreur ici bloquerait l'import de chaque texture du projet : on la signale une fois, sans planter
+                    try { cache = JsonUtility.FromJson<RuleFile>(File.ReadAllText(FilePath))?.rules ?? new List<Rule>(); }
+                    catch (Exception e)
+                    {
+                        LoadError = e.Message;
+                        Debug.LogWarning("Règles d'import ignorées : " + FilePath + " est illisible (" + e.Message + ")");
+                    }
+                }
+                cache.RemoveAll(r => r == null || string.IsNullOrEmpty(r.folder));
             }
             return cache;
         }
@@ -54,6 +68,7 @@ public class ToonImportRules : AssetPostprocessor
 
     public static void Save()
     {
+        if (LoadError != null) return;
         File.WriteAllText(FilePath, JsonUtility.ToJson(new RuleFile { rules = Rules }, true));
         cacheTime = File.GetLastWriteTimeUtc(FilePath);
     }
@@ -124,11 +139,25 @@ public class ToonImportRules : AssetPostprocessor
         return changed;
     }
 
-    private static bool IsNormalMapName(string name) =>
-        name.EndsWith("_n") || name.EndsWith("_nrm") || name.Contains("normal");
+    // Reconnus a la FIN du nom (convention T_Nom_N, T_Nom_M...) : "Porte_Metal_Couleur" reste une image en couleurs
+    private static readonly string[] NormalSuffixes = { "n", "nrm", "nor", "normal", "normals", "normalmap" };
+    private static readonly string[] MaskSuffixes =
+        { "m", "mask", "masque", "ao", "occlusion", "orm", "rma", "mra", "roughness", "metallic", "metalness", "height", "lightmap" };
 
-    private static bool IsMaskName(string name) =>
-        new[] { "mask", "masque", "_ao", "rough", "metal", "lightmap", "_orm", "height" }.Any(name.Contains);
+    // Morceaux du nom separes par _ - . ou espace (le nom est deja en minuscules)
+    private static string[] Tokens(string name) => name.Split(new[] { '_', '-', '.', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+
+    public static bool IsNormalMapName(string name)
+    {
+        var tokens = Tokens(name.ToLowerInvariant());
+        return tokens.Length > 1 && NormalSuffixes.Contains(tokens[tokens.Length - 1]);
+    }
+
+    public static bool IsMaskName(string name)
+    {
+        var tokens = Tokens(name.ToLowerInvariant());
+        return (tokens.Length > 1 && MaskSuffixes.Contains(tokens[tokens.Length - 1])) || tokens.Contains("mask") || tokens.Contains("masque");
+    }
 
     // ---- Fichiers deja importes : meme reglages, a la demande ----
 
@@ -163,10 +192,17 @@ public class ToonImportRules : AssetPostprocessor
 
     public static void DrawRules()
     {
-        EditorGUILayout.LabelField("Chaque fichier qui arrive dans un de ces dossiers reçoit ses réglages automatiquement. " +
-            "Partout : normal maps et masques reconnus à leur nom, caméras et lumières des modèles ignorées.", EditorStyles.wordWrappedMiniLabel);
+        EditorGUILayout.LabelField("Chaque fichier qui arrive dans un de ces dossiers (ou leurs sous-dossiers) reçoit ses réglages automatiquement. " +
+            "Dans tous ces dossiers : normal maps (nom finissant par _N, _Normal...) et masques (_M, _Mask, _AO, _ORM...) reconnus, " +
+            "caméras et lumières des modèles ignorées.", EditorStyles.wordWrappedMiniLabel);
+        if (LoadError != null)
+        {
+            EditorGUILayout.HelpBox("Le fichier des règles est illisible (souvent un conflit Git mal résolu) : les règles sont ignorées tant qu'il n'est pas réparé. " +
+                "Corrige ou supprime « " + FilePath + " ».\n" + LoadError, MessageType.Error);
+            return;
+        }
         if (Rules.Count == 0)
-            EditorGUILayout.HelpBox("Aucune règle : « Créer les dossiers du projet » en ajoute pour le décor, les objets, les personnages, les effets et l'interface.", MessageType.None);
+            EditorGUILayout.HelpBox("Aucune règle : l'étape « Dossiers du projet » en ajoute pour le décor, les objets, les personnages, les effets et l'interface.", MessageType.None);
 
         Rule remove = null;
         foreach (var rule in Rules)
@@ -180,7 +216,11 @@ public class ToonImportRules : AssetPostprocessor
                     remove = rule;
                 EditorGUILayout.EndHorizontal();
                 EditorGUILayout.BeginHorizontal();
-                rule.folder = EditorGUILayout.TextField(new GUIContent("Dossier", "Ce dossier et ses sous-dossiers"), rule.folder);
+                // Dossier de la liste "Dossiers du projet" : il se renomme la-bas (sinon le lien entre les deux serait perdu)
+                if (ToonProjectSetup.IsPlanFolder(rule.folder))
+                    EditorGUILayout.LabelField(new GUIContent("Dossier", "Se renomme dans « Dossiers du projet » ci-dessus"), new GUIContent(rule.folder));
+                else
+                    rule.folder = EditorGUILayout.TextField(new GUIContent("Dossier", "Ce dossier et ses sous-dossiers"), rule.folder);
                 if (GUILayout.Button(new GUIContent("Voir", "Montre le dossier dans la fenêtre Project"), EditorStyles.miniButton, GUILayout.Width(40)))
                 {
                     var asset = AssetDatabase.LoadAssetAtPath<DefaultAsset>(rule.folder.TrimEnd('/'));
@@ -205,35 +245,39 @@ public class ToonImportRules : AssetPostprocessor
                 }
             }
         }
-        if (remove != null) { Rules.Remove(remove); Save(); }
+        if (remove != null)
+        {
+            Rules.Remove(remove);
+            Save();
+            // Sinon "Appliquer" (Dossiers du projet) remettrait la regle aussitot
+            ToonProjectSetup.ForgetRule(remove.folder);
+            GUIUtility.ExitGUI(); // une regle de moins : la mise en page de cette image ne correspond plus
+        }
 
         // Dossier choisi dans la fenetre Project : nouvelle regle pour lui
         string selected = Selection.activeObject != null ? AssetDatabase.GetAssetPath(Selection.activeObject) : null;
         bool isFolder = !string.IsNullOrEmpty(selected) && AssetDatabase.IsValidFolder(selected);
-        using (new EditorGUI.DisabledScope(!isFolder))
+        bool hasRule = isFolder && HasRule(selected);
+        using (new EditorGUI.DisabledScope(!isFolder || hasRule))
         {
-            if (GUILayout.Button(isFolder ? "Ajouter une règle pour « " + selected + " »" : "Ajouter une règle (sélectionne un dossier dans la fenêtre Project)"))
+            string label = !isFolder ? "Ajouter une règle (sélectionne un dossier dans la fenêtre Project)"
+                : hasRule ? "« " + selected + " » a déjà une règle" : "Ajouter une règle pour « " + selected + " »";
+            if (GUILayout.Button(label))
             {
                 Rules.Add(new Rule { label = Path.GetFileName(selected), folder = selected });
                 Save();
+                GUIUtility.ExitGUI();
             }
         }
     }
 
-    // Regles de depart pour les dossiers crees par l'assistant (une regle deja presente pour un dossier est gardee)
-    public static void AddDefaultRules(string root)
+    public static bool HasRule(string folder) =>
+        folder != null && Rules.Any(r => string.Equals(r.folder.TrimEnd('/'), folder.TrimEnd('/'), StringComparison.OrdinalIgnoreCase));
+
+    // Ajoute une regle pour un dossier cree par l'assistant (une regle deja presente pour ce dossier est gardee).
+    // Enregistrer ensuite avec Save().
+    public static void AddRule(Rule rule)
     {
-        void Add(string label, string folder, int size, bool sprites = false, bool normals = false, bool lods = false)
-        {
-            string path = root + "/" + folder;
-            if (Rules.Any(r => string.Equals(r.folder.TrimEnd('/'), path, StringComparison.OrdinalIgnoreCase))) return;
-            Rules.Add(new Rule { label = label, folder = path, maxTextureSize = size, sprites = sprites, outlineNormals = normals, meshLods = lods });
-        }
-        Add("Décor (murs, sols, grands éléments)", "Art/Decor", 2048, lods: true);
-        Add("Objets (meubles, objets du puzzle)", "Art/Objets", 1024, lods: true);
-        Add("Personnages", "Art/Personnages", 2048, normals: true);
-        Add("Effets", "Art/VFX", 512);
-        Add("Interface", "UI", 2048, sprites: true);
-        Save();
+        if (!HasRule(rule.folder)) Rules.Add(rule);
     }
 }

@@ -21,6 +21,7 @@ public static class ToonProjectSetup
         public Action apply;
         public bool optional;   // pas compris dans "Tout préparer"
         public bool done;       // dernier etat calcule
+        public Action<Step> drawExtra; // reglages propres a l'etape, avec leur propre bouton "Appliquer"
     }
 
     private const string PostProcessName = "Post-process";
@@ -30,8 +31,368 @@ public static class ToonProjectSetup
         get => EditorPrefs.GetString(RootPrefKey, "Assets/_Projet");
         set => EditorPrefs.SetString(RootPrefKey, value);
     }
-    private static readonly string[] Folders =
-        { "Art/Decor", "Art/Objets", "Art/Personnages", "Art/VFX", "Audio", "Prefabs", "Scenes", "Scripts", "UI" };
+
+    // ---- Dossiers du jeu : liste modifiable avant de les creer (nom + regle d'import) ----
+
+    public enum FolderKind { None, Decor, Objects, Characters, Effects, Interface }
+    private static readonly string[] KindLabels =
+        { "Aucune règle", "Décor (2048, LOD)", "Objets (1024, LOD)", "Personnages (2048, normales lissées)", "Effets (512)", "Interface (sprites)" };
+
+    [Serializable]
+    public class PlannedFolder
+    {
+        public string path;
+        public FolderKind kind;
+        public string origin;          // nom dans la liste de depart (vide pour un dossier ajoute) : "Réinitialiser" le retrouve
+        // Etat au dernier "Appliquer" : un nom ou une regle change ensuite renomme le dossier / remplace sa regle
+        public bool applied;
+        public string appliedPath;     // chemin complet (Assets/...)
+        public FolderKind appliedKind;
+    }
+
+    [Serializable]
+    private class FolderPlanData
+    {
+        public List<PlannedFolder> folders = new List<PlannedFolder>();
+        public List<string> removed = new List<string>();   // dossiers crees puis retires de la liste : supprimes a "Appliquer" s'ils sont vides
+    }
+
+    private static string PlanPrefKey => "ShaderTools_FolderPlan_" + Application.dataPath;
+    private static FolderPlanData planData;
+    private static string lastApplyMessage;
+
+    private static FolderPlanData Data
+    {
+        get
+        {
+            if (planData == null)
+            {
+                string json = EditorPrefs.GetString(PlanPrefKey, "");
+                planData = string.IsNullOrEmpty(json) ? null : JsonUtility.FromJson<FolderPlanData>(json);
+                if (planData == null || planData.folders == null) planData = new FolderPlanData { folders = DefaultPlan() };
+                if (planData.removed == null) planData.removed = new List<string>();
+                // Liste enregistree par une version precedente : les dossiers au nom de depart retrouvent leur origine
+                var defaults = DefaultPlan().Select(f => f.origin).ToList();
+                foreach (var folder in planData.folders)
+                    if (string.IsNullOrEmpty(folder.origin) && defaults.Contains(folder.path)) folder.origin = folder.path;
+            }
+            return planData;
+        }
+    }
+
+    public static List<PlannedFolder> FolderPlan => Data.folders;
+
+    private static void SavePlan() => EditorPrefs.SetString(PlanPrefKey, JsonUtility.ToJson(Data));
+
+    // Retire une ligne : si son dossier a ete cree, il sera supprime au prochain "Appliquer" (seulement s'il est vide)
+    public static void Remove(PlannedFolder folder)
+    {
+        FolderPlan.Remove(folder);
+        if (folder.applied && !string.IsNullOrEmpty(folder.appliedPath)) Data.removed.Add(folder.appliedPath);
+    }
+
+    // Liste de depart, en gardant le lien avec les dossiers deja crees : "Appliquer" leur rend leur nom de depart
+    // au lieu d'en creer de nouveaux, et supprime (s'ils sont vides) ceux qui avaient ete ajoutes
+    public static void ResetPlan()
+    {
+        var current = FolderPlan.ToList();
+        var fresh = DefaultPlan();
+        foreach (var folder in fresh)
+        {
+            var match = current.FirstOrDefault(c => c.origin == folder.origin);
+            if (match == null) continue;
+            current.Remove(match);
+            folder.applied = match.applied;
+            folder.appliedPath = match.appliedPath;
+            folder.appliedKind = match.appliedKind;
+        }
+        foreach (var added in current.Where(c => c.applied && !string.IsNullOrEmpty(c.appliedPath)))
+            Data.removed.Add(added.appliedPath);
+        Data.folders = fresh;
+        SavePlan();
+    }
+
+    private static List<PlannedFolder> DefaultPlan()
+    {
+        var list = new List<PlannedFolder>
+        {
+            new PlannedFolder { path = "Art/Decor", kind = FolderKind.Decor },
+            new PlannedFolder { path = "Art/Objets", kind = FolderKind.Objects },
+            new PlannedFolder { path = "Art/Personnages", kind = FolderKind.Characters },
+            new PlannedFolder { path = "Art/VFX", kind = FolderKind.Effects },
+            new PlannedFolder { path = "Audio", kind = FolderKind.None },
+            new PlannedFolder { path = "Prefabs", kind = FolderKind.None },
+            new PlannedFolder { path = "Scenes", kind = FolderKind.None },
+            new PlannedFolder { path = "Scripts", kind = FolderKind.None },
+            new PlannedFolder { path = "UI", kind = FolderKind.Interface },
+        };
+        foreach (var folder in list) folder.origin = folder.path;
+        return list;
+    }
+
+    // Plus aucun fichier ni sous-dossier
+    private static bool IsEmptyFolder(string folder) =>
+        AssetDatabase.IsValidFolder(folder) && AssetDatabase.GetSubFolders(folder).Length == 0
+            && AssetDatabase.FindAssets("", new[] { folder }).Length == 0;
+
+    // Dossiers intermediaires laisses vides par un renommage ou une suppression (jamais le dossier du jeu lui-meme)
+    private static void DeleteEmptyParents(string folder)
+    {
+        string parent = Path.GetDirectoryName(folder.TrimEnd('/')).Replace('\\', '/');
+        while (parent.StartsWith(Root + "/", StringComparison.OrdinalIgnoreCase) && IsEmptyFolder(parent)
+            && !ValidPlan().Any(f => SamePath(FullPath(f), parent) || FullPath(f).StartsWith(parent + "/", StringComparison.OrdinalIgnoreCase)))
+        {
+            AssetDatabase.DeleteAsset(parent);
+            parent = Path.GetDirectoryName(parent).Replace('\\', '/');
+        }
+    }
+
+    private static List<string> PendingRemovals() =>
+        Data.removed.Where(p => p.StartsWith(Root + "/", StringComparison.OrdinalIgnoreCase) && AssetDatabase.IsValidFolder(p)
+            && !ValidPlan().Any(f => SamePath(FullPath(f), p))).Distinct().ToList();
+
+    private static string rootEdit;
+
+    // Dossier du jeu, toujours sous Assets (sinon Unity ne voit pas les dossiers) ; null si le nom est impossible
+    public static string NormalizeRoot(string root)
+    {
+        string inner = CleanPath(root);
+        if (inner != null && inner.StartsWith("Assets", StringComparison.OrdinalIgnoreCase) && (inner.Length == 6 || inner[6] == '/'))
+            inner = inner.Length == 6 ? null : inner.Substring(7);
+        return inner == null ? null : "Assets/" + inner;
+    }
+
+    // Noms reserves par Windows : impossibles pour un dossier, meme avec une extension
+    private static readonly HashSet<string> ReservedNames = new HashSet<string>(
+        new[] { "con", "prn", "aux", "nul" }.Concat(Enumerable.Range(1, 9).SelectMany(i => new[] { "com" + i, "lpt" + i })));
+
+    // Chemin relatif au dossier du jeu, nettoye ; null si le nom ne peut pas etre un dossier
+    private static string CleanPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        var parts = path.Replace('\\', '/').Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries).Select(p => p.Trim()).ToList();
+        if (parts.Count == 0 || parts.Any(p => p.Length == 0 || p.EndsWith(".") || p.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+            || ReservedNames.Contains(p.Split('.')[0].ToLowerInvariant()))) return null;
+        return string.Join("/", parts);
+    }
+
+    // Dossier de la liste : sa regle d'import ne se renomme pas a la main (le lien serait perdu)
+    public static bool IsPlanFolder(string folder) => ValidPlan().Any(f => SamePath(FullPath(f), folder));
+
+    // Regle retiree a la main pour un dossier de la liste : il passe en "Aucune règle" (sinon "Appliquer" la remettrait)
+    public static void ForgetRule(string folder)
+    {
+        foreach (var entry in ValidPlan().Where(f => SamePath(FullPath(f), folder) && f.kind != FolderKind.None).ToList())
+        {
+            entry.kind = FolderKind.None;
+            if (Linked(entry)) entry.appliedKind = FolderKind.None;
+        }
+        SavePlan();
+        lastCheck = 0;
+    }
+
+    private static IEnumerable<PlannedFolder> ValidPlan() =>
+        FolderPlan.Where(f => CleanPath(f.path) != null).GroupBy(f => CleanPath(f.path).ToLowerInvariant()).Select(g => g.First());
+
+    private static string FullPath(PlannedFolder folder) => Root + "/" + CleanPath(folder.path);
+
+    private static readonly string[] KindSuffixes = { "", " (décor)", " (objets)", " (personnages)", " (effets)", " (interface)" };
+
+    private static ToonImportRules.Rule RuleFor(string path, FolderKind kind)
+    {
+        string label = Path.GetFileName(path) + KindSuffixes[(int)kind];
+        switch (kind)
+        {
+            case FolderKind.Decor: return new ToonImportRules.Rule { label = label, folder = path, maxTextureSize = 2048, meshLods = true };
+            case FolderKind.Objects: return new ToonImportRules.Rule { label = label, folder = path, maxTextureSize = 1024, meshLods = true };
+            case FolderKind.Characters: return new ToonImportRules.Rule { label = label, folder = path, maxTextureSize = 2048, outlineNormals = true };
+            case FolderKind.Effects: return new ToonImportRules.Rule { label = label, folder = path, maxTextureSize = 512 };
+            case FolderKind.Interface: return new ToonImportRules.Rule { label = label, folder = path, maxTextureSize = 2048, sprites = true };
+            default: return null;
+        }
+    }
+
+    private static bool SamePath(string a, string b) => string.Equals(a?.TrimEnd('/'), b?.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
+
+    // Le lien avec un dossier deja cree ne vaut que dans le dossier du jeu actuel : changer de dossier du jeu
+    // cree les dossiers dans le nouveau, sans jamais deplacer ni supprimer ceux de l'ancien
+    private static bool Linked(PlannedFolder folder) =>
+        folder.applied && folder.appliedPath != null && folder.appliedPath.StartsWith(Root + "/", StringComparison.OrdinalIgnoreCase);
+
+    // A jour : le dossier existe, pas de renommage ni de changement de regle en attente, et sa regle est la
+    private static bool IsApplied(PlannedFolder folder)
+    {
+        string path = FullPath(folder);
+        if (!AssetDatabase.IsValidFolder(path)) return false;
+        // Comparaison exacte : changer seulement les majuscules ("objets" -> "Objets") est aussi un renommage
+        if (Linked(folder) && (!string.Equals(folder.appliedPath, path, StringComparison.Ordinal) || folder.appliedKind != folder.kind)) return false;
+        return folder.kind == FolderKind.None || ToonImportRules.HasRule(path);
+    }
+
+    private static bool FoldersDone() => ValidPlan().All(IsApplied) && PendingRemovals().Count == 0;
+
+    // Deplace un dossier (son contenu et les liens vers ses fichiers suivent). Changer seulement les majuscules
+    // passe par un nom temporaire (Windows ne distingue pas "objets" et "Objets"). Renvoie l'erreur, null si tout va bien.
+    private static string MoveFolder(string from, string to)
+    {
+        EnsureFolder(Path.GetDirectoryName(to).Replace('\\', '/'));
+        if (SamePath(from, to))
+        {
+            string temp = to + "_renommage";
+            string first = AssetDatabase.MoveAsset(from, temp);
+            if (!string.IsNullOrEmpty(first)) return first;
+            string second = AssetDatabase.MoveAsset(temp, to);
+            return string.IsNullOrEmpty(second) ? null : second;
+        }
+        string error = AssetDatabase.MoveAsset(from, to);
+        return string.IsNullOrEmpty(error) ? null : error;
+    }
+
+    // Apres un deplacement : les regles, les liens de la liste et les dossiers a supprimer qui etaient dedans suivent
+    // (sous-dossiers compris : renommer "Art" garde les regles de "Art/Decor")
+    private static void RewritePaths(string from, string to, FolderKind kind)
+    {
+        string Rewrite(string p)
+        {
+            if (p == null) return null;
+            string trimmed = p.TrimEnd('/');
+            if (SamePath(trimmed, from)) return to;
+            return trimmed.StartsWith(from + "/", StringComparison.OrdinalIgnoreCase) ? to + trimmed.Substring(from.Length) : p;
+        }
+        foreach (var rule in ToonImportRules.Rules)
+        {
+            // Nom donne par l'outil : il suit le nouveau nom ; un nom ecrit a la main est garde
+            if (SamePath(rule.folder, from) && rule.label == Path.GetFileName(from) + KindSuffixes[(int)kind])
+                rule.label = Path.GetFileName(to) + KindSuffixes[(int)kind];
+            rule.folder = Rewrite(rule.folder);
+        }
+        foreach (var entry in FolderPlan) entry.appliedPath = Rewrite(entry.appliedPath);
+        Data.removed = Data.removed.Select(Rewrite).ToList();
+    }
+
+    private static void ApplyFolders()
+    {
+        var notes = new List<string>();
+        foreach (var folder in ValidPlan())
+        {
+            string path = FullPath(folder);
+            // Renomme : le dossier deja cree est deplace avec son contenu et sa regle
+            if (Linked(folder) && !string.Equals(folder.appliedPath, path, StringComparison.Ordinal) && AssetDatabase.IsValidFolder(folder.appliedPath))
+            {
+                string from = folder.appliedPath;
+                if (!SamePath(from, path) && AssetDatabase.IsValidFolder(path))
+                    notes.Add("« " + path + " » existe déjà : « " + from + " » n'a pas été renommé.");
+                else
+                {
+                    string error = MoveFolder(from, path);
+                    if (error != null) notes.Add("« " + from + " » n'a pas pu être renommé (" + error + ").");
+                    else
+                    {
+                        RewritePaths(from, path, folder.appliedKind);
+                        DeleteEmptyParents(from);
+                    }
+                }
+            }
+            EnsureFolder(path);
+            // Autre regle choisie : l'ancienne est remplacee
+            if (Linked(folder) && folder.appliedKind != folder.kind)
+                ToonImportRules.Rules.RemoveAll(r => SamePath(r.folder, path));
+            var rule = RuleFor(path, folder.kind);
+            if (rule != null) ToonImportRules.AddRule(rule);
+            folder.applied = true;
+            folder.appliedPath = path;
+            folder.appliedKind = folder.kind;
+        }
+
+        // Dossiers retires de la liste : supprimes s'ils sont vides, gardes (et signales) s'ils contiennent des fichiers
+        var kept = new List<string>();
+        foreach (string path in PendingRemovals())
+        {
+            if (!IsEmptyFolder(path)) { kept.Add(path); continue; }
+            AssetDatabase.DeleteAsset(path);
+            ToonImportRules.Rules.RemoveAll(r => SamePath(r.folder, path));
+            DeleteEmptyParents(path);
+        }
+        Data.removed.Clear();
+        if (kept.Count > 0)
+            notes.Add("Gardé" + (kept.Count > 1 ? "s" : "") + " car " + (kept.Count > 1 ? "ils contiennent" : "il contient") +
+                " des fichiers (à supprimer à la main si besoin) : " + string.Join(", ", kept));
+        lastApplyMessage = notes.Count == 0 ? null : string.Join("\n", notes);
+        foreach (string note in notes) Debug.LogWarning("Préparer le projet : " + note);
+        ToonImportRules.Save();
+        SavePlan();
+    }
+
+    // Changement de nom ou de regle dans la liste (applique au prochain "Appliquer")
+    public static void Edit(PlannedFolder folder, string path, FolderKind kind)
+    {
+        if (path == folder.path && kind == folder.kind) return;
+        // Dossier deja la (cree a la main, ou par une version precedente de l'outil) : au premier changement,
+        // on retient son nom et sa regle actuels pour le renommer au lieu d'en creer un autre
+        if (!Linked(folder) && CleanPath(folder.path) != null && AssetDatabase.IsValidFolder(FullPath(folder)))
+        {
+            folder.applied = true;
+            folder.appliedPath = FullPath(folder);
+            folder.appliedKind = folder.kind;
+        }
+        folder.path = path;
+        folder.kind = kind;
+    }
+
+    private static void DrawFolderPlan(Step step)
+    {
+        EditorGUILayout.LabelField("Dossiers dans « " + Root + " » : renomme, ajoute ou retire, puis « Appliquer ». " +
+            "« Art/Decor » crée Decor dans Art. Un dossier déjà créé est renommé avec son contenu. La règle d'import se choisit à droite.",
+            EditorStyles.wordWrappedMiniLabel);
+        PlannedFolder remove = null;
+        var seen = new HashSet<string>();
+        var allPaths = ValidPlan().Select(f => CleanPath(f.path).ToLowerInvariant()).ToList();
+        EditorGUI.BeginChangeCheck();
+        foreach (var folder in FolderPlan)
+        {
+            string clean = CleanPath(folder.path);
+            bool valid = clean != null;
+            bool duplicate = valid && !seen.Add(clean.ToLowerInvariant());
+            EditorGUILayout.BeginHorizontal();
+            // Toujours un libelle a cet endroit (meme vide) : la mise en page ne bouge pas pendant la frappe
+            GUILayout.Label(valid && !duplicate && IsApplied(folder) ? "✔" : " ", GUILayout.Width(14));
+            string newPath = EditorGUILayout.TextField(folder.path);
+            var newKind = (FolderKind)EditorGUILayout.Popup((int)folder.kind, KindLabels, GUILayout.Width(170));
+            Edit(folder, newPath, newKind);
+            if (GUILayout.Button(new GUIContent("✕", "Retirer de la liste. Un dossier déjà créé est supprimé à « Appliquer » s'il est vide (gardé s'il contient des fichiers)."), EditorStyles.miniButton, GUILayout.Width(22)))
+                remove = folder;
+            EditorGUILayout.EndHorizontal();
+            if (!valid)
+                EditorGUILayout.LabelField("    Nom impossible pour un dossier (vide, caractères comme * ? \" < > |, ou nom réservé comme CON) : ignoré.", EditorStyles.miniLabel);
+            else if (duplicate)
+                EditorGUILayout.LabelField("    Déjà dans la liste au-dessus : ignoré.", EditorStyles.miniLabel);
+            else if (allPaths.Any(p => p.StartsWith(clean.ToLowerInvariant() + "/")))
+                EditorGUILayout.LabelField("    Contient d'autres dossiers de la liste : en le renommant, renomme-les aussi.", EditorStyles.miniLabel);
+        }
+        EditorGUILayout.BeginHorizontal();
+        bool add = GUILayout.Button("Ajouter un dossier", EditorStyles.miniButton);
+        bool reset = GUILayout.Button(new GUIContent("Réinitialiser", "Remet la liste de départ. À « Appliquer », les dossiers renommés reprennent leur nom de départ " +
+            "et ceux qui avaient été ajoutés sont supprimés s'ils sont vides."), EditorStyles.miniButton);
+        bool apply;
+        using (new EditorGUI.DisabledScope(step.done))
+            apply = GUILayout.Button(new GUIContent("Appliquer", "Crée les nouveaux dossiers, renomme ceux qui ont changé de nom, supprime ceux retirés de la liste s'ils sont vides, et met les règles à jour"), EditorStyles.miniButton);
+        EditorGUILayout.EndHorizontal();
+        if (lastApplyMessage != null) EditorGUILayout.HelpBox(lastApplyMessage, MessageType.Info);
+        bool edited = EditorGUI.EndChangeCheck();
+
+        if (remove != null) Remove(remove);
+        if (add) FolderPlan.Add(new PlannedFolder { path = "NouveauDossier", kind = FolderKind.None });
+        if (reset) ResetPlan();
+        else if (edited) SavePlan();
+        if (edited)
+        {
+            lastCheck = 0; // la coche de l'etape suit la liste
+            if (!apply) lastApplyMessage = null;
+        }
+        if (apply) Run(new[] { step }, "Préparer le projet : " + step.title);
+        // Lignes ajoutees ou retirees : la mise en page de cette image ne correspond plus, on la recommence
+        if (add || reset || remove != null) GUIUtility.ExitGUI();
+    }
 
     private static List<Step> projectSteps, sceneSteps;
     private static double lastCheck;
@@ -58,7 +419,20 @@ public static class ToonProjectSetup
 
         scroll = EditorGUILayout.BeginScrollView(scroll);
         EditorGUILayout.LabelField("Projet (une seule fois)", EditorStyles.boldLabel);
-        Root = EditorGUILayout.TextField(new GUIContent("Dossier du jeu", "Les dossiers du projet sont créés dedans"), Root);
+        // Texte tape garde a part : un nom en cours de saisie (vide, incomplet) ne remplace pas le dossier
+        if (rootEdit == null) rootEdit = Root;
+        EditorGUI.BeginChangeCheck();
+        rootEdit = EditorGUILayout.TextField(new GUIContent("Dossier du jeu", "Les dossiers du projet sont créés dedans"), rootEdit);
+        string normalized = NormalizeRoot(rootEdit);
+        if (EditorGUI.EndChangeCheck())
+        {
+            if (normalized != null) Root = normalized;
+            lastCheck = 0;
+        }
+        if (normalized == null)
+            EditorGUILayout.LabelField("Nom impossible pour un dossier : les dossiers restent dans « " + Root + " ».", EditorStyles.miniLabel);
+        else if (normalized != rootEdit)
+            EditorGUILayout.LabelField("Créé dans « " + normalized + " ».", EditorStyles.miniLabel);
         DrawSteps(projectSteps, "Tout préparer dans le projet", "Préparer le projet");
 
         EditorGUILayout.Space();
@@ -83,10 +457,13 @@ public static class ToonProjectSetup
                 GUI.contentColor = step.done ? new Color(0.4f, 0.85f, 0.4f) : previous;
                 EditorGUILayout.LabelField((step.done ? "✔  " : "○  ") + step.title + (step.optional ? " (au choix)" : ""), EditorStyles.boldLabel);
                 GUI.contentColor = previous;
-                if (!step.done && step.apply != null && GUILayout.Button("Faire", GUILayout.Width(60)))
+                // Etape avec ses propres reglages : son bouton "Appliquer" est sous la liste (la mise en page au-dessus
+                // des champs ne doit pas changer quand l'etape se coche ou se decoche pendant la frappe)
+                if (step.drawExtra == null && !step.done && step.apply != null && GUILayout.Button("Appliquer", GUILayout.Width(75)))
                     Run(new[] { step }, undoName + " : " + step.title);
                 EditorGUILayout.EndHorizontal();
-                if (!step.done) EditorGUILayout.LabelField(step.explanation, EditorStyles.wordWrappedMiniLabel);
+                if (!step.done || step.drawExtra != null) EditorGUILayout.LabelField(step.explanation, EditorStyles.wordWrappedMiniLabel);
+                step.drawExtra?.Invoke(step);
             }
         }
         var todo = steps.Where(s => !s.done && !s.optional && s.apply != null).ToList();
@@ -170,14 +547,11 @@ public static class ToonProjectSetup
             new Step
             {
                 title = "Dossiers du projet et règles d'import",
-                explanation = "Crée Art/Decor, Art/Objets, Art/Personnages, Art/VFX, Audio, Prefabs, Scenes, Scripts et UI dans le dossier du jeu, " +
-                    "avec des règles d'import (voir plus bas) : taille des textures, LOD du décor, normales lissées des personnages, sprites de l'interface.",
-                isDone = () => Folders.All(f => AssetDatabase.IsValidFolder(Root + "/" + f)) && ToonImportRules.Find(Root + "/Art/Decor/x") != null,
-                apply = () =>
-                {
-                    foreach (var folder in Folders) EnsureFolder(Root + "/" + folder);
-                    ToonImportRules.AddDefaultRules(Root);
-                },
+                explanation = "Chaque dossier peut avoir une règle d'import : taille des textures, LOD du décor, normales lissées des personnages, " +
+                    "sprites de l'interface (détail plus bas, dans « Règles d'import par dossier »).",
+                isDone = FoldersDone,
+                apply = ApplyFolders,
+                drawExtra = DrawFolderPlan,
             },
             new Step
             {

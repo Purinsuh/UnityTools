@@ -14,6 +14,7 @@ public static class ToonAtmosphereTools
     private const int GlobalPriority = 10;
     private const int ZonePriority = 20;
     private const string GlobalName = "Atmosphere (scene)";
+    private const string ZonePrefix = "Atmosphere - ";
     private const string SettingsFoldoutKey = "ShaderTools_AtmoSettingsOpen";
 
     public struct Preset
@@ -82,7 +83,9 @@ public static class ToonAtmosphereTools
                 "Donne une ambiance à la scène : voile coloré au loin, teinte chaude ou froide, coins assombris.\n" +
                 "1. Choisis où l'appliquer : toute la scène, ou une pièce (sélectionne d'abord ses murs et son sol).\n" +
                 "2. Clique sur une ambiance. Tu peux en changer à tout moment, Ctrl+Z annule.\n" +
-                "3. Si besoin, ajuste-la dans « Réglages fins ».",
+                "3. Si besoin, ajuste-la dans « Réglages fins ».\n" +
+                "Une pièce est une boîte invisible (déclencheur) : dans vos scripts de clic ou de visée, utilisez " +
+                "QueryTriggerInteraction.Ignore pour que les rayons la traversent.",
                 MessageType.Info);
 
         if (!DrawInstallation()) return;
@@ -90,16 +93,25 @@ public static class ToonAtmosphereTools
         // 1. Où appliquer
         EditorGUILayout.LabelField("1. Appliquer à", EditorStyles.boldLabel);
         target = GUILayout.Toolbar(target, new[] { "Toute la scène", "Une pièce (sélection)" }, GUILayout.Height(24));
-        var bounds = GetSelectionBounds();
+        // Pièce déjà créée sélectionnée : un clic sur une ambiance la remplace (au lieu d'en créer une autre)
+        var zone = target == 1 ? SelectedZone() : null;
+        // Taille de la sélection : seulement pour une nouvelle pièce (la fenêtre se redessine au moindre mouvement)
+        var bounds = target == 1 && zone == null ? GetSelectionBounds() : null;
         if (target == 1)
-            EditorGUILayout.HelpBox(bounds.HasValue
-                ? "La pièce prendra la taille des " + Selection.gameObjects.Length + " objet(s) sélectionné(s)."
-                : "Sélectionne dans la Hierarchy les objets de la pièce (murs, sol, plafond).", bounds.HasValue ? MessageType.None : MessageType.Warning);
+        {
+            if (zone != null)
+                EditorGUILayout.HelpBox("L'ambiance de la pièce « " + zone.name + " » sera remplacée.", MessageType.None);
+            else
+                EditorGUILayout.HelpBox(bounds.HasValue
+                    ? "La pièce prendra la taille des " + Selection.gameObjects.Length + " objet(s) sélectionné(s)."
+                    : "Sélectionne dans la Hierarchy les objets de la pièce (murs, sol, plafond), ou une pièce déjà créée pour changer son ambiance.",
+                    bounds.HasValue ? MessageType.None : MessageType.Warning);
+        }
 
         // 2. Choisir l'ambiance : boutons par famille, avec les couleurs du voile (proche / lointaine)
         EditorGUILayout.Space();
         EditorGUILayout.LabelField("2. Choisir une ambiance", EditorStyles.boldLabel);
-        bool canApply = target == 0 || bounds.HasValue;
+        bool canApply = target == 0 || zone != null || bounds.HasValue;
         using (new EditorGUI.DisabledScope(!canApply))
         {
             foreach (var family in Families)
@@ -111,7 +123,14 @@ public static class ToonAtmosphereTools
                     EditorGUILayout.BeginHorizontal();
                     for (int j = i; j < i + 2; j++)
                     {
-                        if (j < presets.Count) { if (PresetButton(presets[j])) Apply(presets[j], bounds, folder); }
+                        if (j < presets.Count)
+                        {
+                            if (PresetButton(presets[j]))
+                            {
+                                Apply(presets[j], zone, bounds, folder);
+                                GUIUtility.ExitGUI(); // la liste des ambiances vient de changer
+                            }
+                        }
                         else GUILayout.FlexibleSpace();
                     }
                     EditorGUILayout.EndHorizontal();
@@ -120,19 +139,36 @@ public static class ToonAtmosphereTools
         }
 
         // Ambiances présentes dans la scène, et réglages fins de celle qui est sélectionnée (sinon la globale)
-        var volumes = FindVolumes().Where(v => v.sharedProfile != null && v.sharedProfile.Has<ToonAtmosphere>()).ToList();
-        if (volumes.Count == 0) return;
+        var volumes = SceneVolumes().Where(HasAtmosphere).ToList();
+        if (volumes.Count == 0)
+        {
+            DrawCleanup(folder);
+            return;
+        }
         EditorGUILayout.Space();
         EditorGUILayout.LabelField("Ambiances déjà dans la scène", EditorStyles.boldLabel);
         var global = volumes.FirstOrDefault(v => v.isGlobal && v.name == GlobalName);
         var selected = Selection.activeGameObject != null ? Selection.activeGameObject.GetComponent<Volume>() : null;
         if (selected == null || !volumes.Contains(selected)) selected = global ?? volumes[0];
+        int cameraMask = CameraVolumeMask();
         foreach (var v in volumes)
         {
             EditorGUILayout.BeginHorizontal();
             var style = v == selected ? EditorStyles.boldLabel : EditorStyles.label;
-            if (GUILayout.Button(new GUIContent((v.isGlobal ? "Scène : " : "Pièce : ") + v.name, "Cliquer pour la régler"), style))
+            bool off = !v.enabled || !v.gameObject.activeInHierarchy;
+            // Calque que les caméras ne lisent pas (leur réglage Volume Mask) : l'ambiance ne s'affiche pas
+            bool unseen = (cameraMask & (1 << v.gameObject.layer)) == 0;
+            if (GUILayout.Button(new GUIContent((v.isGlobal ? "Scène : " : "Pièce : ") + v.name + (off ? " (désactivée)" : "") +
+                (unseen ? " (la caméra ne la voit pas)" : ""), "Cliquer pour la régler"), style))
                 Selection.activeGameObject = v.gameObject;
+            if (unseen && GUILayout.Button(new GUIContent("Corriger",
+                "La caméra ne lit que les ambiances de certains calques (Volume Mask, « Default » par défaut), et pas « " +
+                LayerMask.LayerToName(v.gameObject.layer) + " » : cette ambiance ne s'affiche pas. La corriger la met sur un calque que la caméra lit."),
+                GUILayout.Width(70)))
+            {
+                Undo.RecordObject(v.gameObject, "Ambiance : calque lu par la caméra");
+                v.gameObject.layer = FirstLayer(cameraMask);
+            }
             if (GUILayout.Button(new GUIContent("Supprimer", "Retire cette ambiance de la scène (Ctrl+Z pour annuler)"), GUILayout.Width(80)))
             {
                 Undo.DestroyObjectImmediate(v.gameObject);
@@ -145,7 +181,62 @@ public static class ToonAtmosphereTools
         bool open = EditorPrefs.GetBool(SettingsFoldoutKey, false);
         bool newOpen = EditorGUILayout.Foldout(open, "3. Réglages fins : " + selected.name, true, EditorStyles.foldoutHeader);
         if (newOpen != open) EditorPrefs.SetBool(SettingsFoldoutKey, newOpen);
-        if (newOpen) DrawSettings(selected);
+        if (newOpen)
+        {
+            // Réglage partagé (pièce dupliquée avec Ctrl+D, scène copiée) : le changer modifierait aussi l'autre
+            string sharedWith = SharedWith(selected);
+            if (sharedWith != null)
+            {
+                EditorGUILayout.HelpBox("Ces réglages servent aussi pour " + sharedWith + " : les changer modifierait les deux.", MessageType.Warning);
+                if (GUILayout.Button("Séparer (copie à part pour cette ambiance)"))
+                {
+                    Detach(selected, folder);
+                    GUIUtility.ExitGUI();
+                }
+            }
+            DrawSettings(selected);
+        }
+        DrawCleanup(folder);
+    }
+
+    // Une pièce supprimée (ou Ctrl+Z après sa création) laisse son fichier de réglages : ils s'accumulent dans le dossier
+    private static void DrawCleanup(string folder)
+    {
+        EditorGUILayout.Space();
+        if (!GUILayout.Button(new GUIContent("Ranger les réglages d'ambiance inutilisés…",
+            "Cherche dans « " + folder + " » les réglages qu'aucune scène ni aucun prefab n'utilise plus, et propose de les mettre à la corbeille."),
+            EditorStyles.miniButton))
+            return;
+        var unused = FindUnusedProfiles(folder);
+        if (unused.Count == 0)
+            EditorUtility.DisplayDialog("Ranger les ambiances", "Rien à ranger : tous les réglages d'ambiance servent encore.", "OK");
+        else if (EditorUtility.DisplayDialog("Ranger les ambiances",
+            unused.Count + " réglage(s) d'ambiance ne servent plus (aucune scène ni aucun prefab ne les utilise) :\n" +
+            string.Join("\n", unused.Take(15).Select(Path.GetFileNameWithoutExtension)) + (unused.Count > 15 ? "\n..." : "") +
+            "\n\nLes mettre à la corbeille de l'ordinateur ? (Ctrl+Z ne les ramènera pas)", "Mettre à la corbeille", "Annuler"))
+        {
+            var failed = new List<string>();
+            AssetDatabase.MoveAssetsToTrash(unused.ToArray(), failed);
+        }
+        GUIUtility.ExitGUI();
+    }
+
+    // Réglages d'ambiance de l'outil ("Atmosphere_...") qu'aucune scène (même ouverte et pas encore enregistrée),
+    // aucun prefab et aucun autre fichier du projet n'utilisent
+    public static List<string> FindUnusedProfiles(string folder)
+    {
+        if (!AssetDatabase.IsValidFolder(folder)) return new List<string>();
+        var profiles = AssetDatabase.FindAssets("t:VolumeProfile", new[] { folder }).Select(AssetDatabase.GUIDToAssetPath)
+            .Where(p => Path.GetFileName(p).StartsWith("Atmosphere_")).Distinct().ToList();
+        if (profiles.Count == 0) return profiles;
+        var candidates = new HashSet<string>(profiles);
+        var used = new HashSet<string>(Object.FindObjectsByType<Volume>(FindObjectsInactive.Include, FindObjectsSortMode.None)
+            .Where(v => v.sharedProfile != null).Select(v => AssetDatabase.GetAssetPath(v.sharedProfile)));
+        // Les liens entre fichiers viennent de la base d'Unity : marche aussi si le projet enregistre en binaire
+        var users = AssetDatabase.GetAllAssetPaths().Where(p => p.StartsWith("Assets/") && !candidates.Contains(p) &&
+            (p.EndsWith(".unity") || p.EndsWith(".prefab") || p.EndsWith(".asset"))).ToArray();
+        used.UnionWith(AssetDatabase.GetDependencies(users, false));
+        return profiles.Where(p => !used.Contains(p)).ToList();
     }
 
     // Bouton d'ambiance : pastille des couleurs du voile + nom, description en infobulle
@@ -167,10 +258,19 @@ public static class ToonAtmosphereTools
         return clicked;
     }
 
-    private static void Apply(Preset preset, Bounds? bounds, string folder)
+    private static void Apply(Preset preset, Volume zone, Bounds? bounds, string folder)
     {
         if (target == 0) ApplyGlobal(preset, folder);
+        else if (zone != null) ReplaceZone(zone, preset, folder);
         else if (bounds.HasValue) CreateZone(preset, bounds.Value, folder);
+    }
+
+    // Pièce déjà créée (Volume local avec l'atmosphère) sélectionnée
+    private static Volume SelectedZone()
+    {
+        var go = Selection.activeGameObject;
+        var volume = go != null ? go.GetComponent<Volume>() : null;
+        return volume != null && !volume.isGlobal && HasAtmosphere(volume) ? volume : null;
     }
 
     // ---- Installation de l'effet sur les renderers URP du projet ----
@@ -237,7 +337,7 @@ public static class ToonAtmosphereTools
 
     public static Volume ApplyGlobal(Preset preset, string folder)
     {
-        var volume = FindVolumes().FirstOrDefault(v => v.isGlobal && v.name == GlobalName);
+        var volume = SceneVolumes().FirstOrDefault(v => v.isGlobal && v.name == GlobalName);
         if (volume == null)
         {
             var go = new GameObject(GlobalName);
@@ -247,19 +347,43 @@ public static class ToonAtmosphereTools
             volume.priority = GlobalPriority;
         }
         Undo.RecordObject(volume, "Ambiance de la scène");
-        string scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
-        // Le profil de la scène est réutilisé (les autres scènes ne sont pas touchées)
-        if (volume.sharedProfile == null || !AssetDatabase.GetAssetPath(volume.sharedProfile).StartsWith(folder))
-            volume.sharedProfile = CreateProfile(folder + "/Atmosphere_" + scene + ".asset");
+        // Ambiance coupée (objet ou composant désactivé) : on la rallume, sinon le clic ne changerait rien à l'écran
+        volume.enabled = true;
+        if (!volume.gameObject.activeSelf)
+        {
+            Undo.RecordObject(volume.gameObject, "Ambiance de la scène");
+            volume.gameObject.SetActive(true);
+        }
+        if (volume.sharedProfile == null)
+            volume.sharedProfile = CreateProfile(folder + "/Atmosphere_" + SceneName() + ".asset");
+        // Une scène copiée garde d'abord les réglages de l'originale : on lui en fait des propres avant de les changer
+        else if (IsShared(volume))
+            Detach(volume, folder);
         ApplyPreset(volume.sharedProfile, preset);
         Selection.activeGameObject = volume.gameObject;
         return volume;
     }
 
+    // Change l'ambiance d'une pièce déjà créée
+    public static void ReplaceZone(Volume zone, Preset preset, string folder)
+    {
+        if (IsShared(zone)) Detach(zone, folder);
+        ApplyPreset(zone.sharedProfile, preset);
+        // Nom donné par l'outil : il suit l'ambiance ; un nom écrit à la main est gardé
+        if (zone.name.StartsWith(ZonePrefix))
+        {
+            Undo.RecordObject(zone.gameObject, "Ambiance de la pièce");
+            zone.gameObject.name = ZonePrefix + preset.name;
+        }
+        Selection.activeGameObject = zone.gameObject;
+    }
+
     public static void CreateZone(Preset preset, Bounds bounds, string folder)
     {
-        var go = new GameObject("Atmosphere - " + preset.name);
+        var go = new GameObject(ZonePrefix + preset.name);
         Undo.RegisterCreatedObjectUndo(go, "Zone d'atmosphère");
+        // Calque lu par les caméras (« Default » sauf réglage contraire), avant l'ajout du Volume qui s'enregistre sous ce calque
+        go.layer = FirstLayer(CameraVolumeMask());
         go.transform.position = bounds.center;
         var box = go.AddComponent<BoxCollider>();
         box.isTrigger = true;
@@ -268,10 +392,82 @@ public static class ToonAtmosphereTools
         volume.isGlobal = false;
         volume.priority = ZonePriority;
         volume.blendDistance = 1.5f; // transition douce en entrant dans la pièce
-        string scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
-        volume.sharedProfile = CreateProfile(folder + "/Atmosphere_" + scene + "_Zone.asset");
+        volume.sharedProfile = CreateProfile(folder + "/" + ZoneProfileName() + ".asset");
         ApplyPreset(volume.sharedProfile, preset);
         Selection.activeGameObject = go;
+    }
+
+    private static string SceneName()
+    {
+        string name = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+        return string.IsNullOrEmpty(name) ? "SansNom" : name;
+    }
+
+    private static string ZoneProfileName() => "Atmosphere_" + SceneName() + "_Zone";
+
+    // Avec qui ce réglage est partagé : une autre ambiance de la scène (pièce dupliquée avec Ctrl+D) ou une autre scène
+    // enregistrée (scène copiée). null s'il ne sert qu'ici
+    private static string SharedWith(Volume volume)
+    {
+        if (volume.sharedProfile == null) return null;
+        var other = SceneVolumes().FirstOrDefault(v => v != volume && v.sharedProfile == volume.sharedProfile);
+        if (other != null) return "l'ambiance « " + other.name + " » de cette scène";
+        var scenes = OtherScenesUsing(volume.sharedProfile);
+        return scenes.Count > 0 ? "la scène « " + Path.GetFileNameWithoutExtension(scenes[0]) + " »" : null;
+    }
+
+    public static bool IsShared(Volume volume) => SharedWith(volume) != null;
+
+    // Fichiers utilisés par chaque scène enregistrée autre que la scène active. Gardé en mémoire (la fenêtre se redessine
+    // à chaque mouvement de curseur) et refait quand un fichier du projet change ou qu'on change de scène
+    private static Dictionary<string, List<string>> otherScenesCache;
+    private static string otherScenesCacheScene;
+
+    [InitializeOnLoadMethod]
+    private static void WatchProject() => EditorApplication.projectChanged += () => otherScenesCache = null;
+
+    private static List<string> OtherScenesUsing(Object asset)
+    {
+        string active = UnityEngine.SceneManagement.SceneManager.GetActiveScene().path;
+        if (otherScenesCache == null || otherScenesCacheScene != active)
+        {
+            otherScenesCache = new Dictionary<string, List<string>>();
+            otherScenesCacheScene = active;
+            foreach (string scene in AssetDatabase.FindAssets("t:Scene", new[] { "Assets" }).Select(AssetDatabase.GUIDToAssetPath).Distinct())
+            {
+                if (scene == active) continue;
+                foreach (string used in AssetDatabase.GetDependencies(scene, false))
+                {
+                    if (!otherScenesCache.TryGetValue(used, out var scenes)) otherScenesCache[used] = scenes = new List<string>();
+                    scenes.Add(scene);
+                }
+            }
+        }
+        return otherScenesCache.TryGetValue(AssetDatabase.GetAssetPath(asset), out var result) ? result : new List<string>();
+    }
+
+    // Copie à part du réglage pour cette ambiance (chaque composant est copié : copier le profil seul garderait
+    // les mêmes composants, et modifier l'un modifierait encore l'autre)
+    public static void Detach(Volume volume, string folder)
+    {
+        var old = volume.sharedProfile;
+        string path = folder + "/" + (volume.isGlobal ? "Atmosphere_" + SceneName() : ZoneProfileName()) + ".asset";
+        EnsureFolderExists(folder);
+        var copy = ScriptableObject.CreateInstance<VolumeProfile>();
+        AssetDatabase.CreateAsset(copy, AssetDatabase.GenerateUniqueAssetPath(path));
+        foreach (var component in old.components)
+        {
+            if (component == null) continue;
+            var clone = Object.Instantiate(component);
+            clone.name = component.name;
+            clone.hideFlags = HideFlags.HideInInspector | HideFlags.HideInHierarchy;
+            copy.components.Add(clone);
+            AssetDatabase.AddObjectToAsset(clone, copy);
+        }
+        EditorUtility.SetDirty(copy);
+        AssetDatabase.SaveAssets();
+        Undo.RecordObject(volume, "Séparer l'ambiance");
+        volume.sharedProfile = copy;
     }
 
     private static VolumeProfile CreateProfile(string path)
@@ -374,8 +570,8 @@ public static class ToonAtmosphereTools
             Slider(vignette, vignette.intensity, "Coins assombris (vignette)", 0f, 1f);
         if (profile.TryGet(out ColorAdjustments grading))
         {
-            Slider(grading, grading.postExposure, "Luminosité (0 = celle de la scène)", -3f, 1f);
-            Slider(grading, grading.saturation, "Couleurs (0 = celles de la scène)", -100f, 50f);
+            SliderOrScene(grading, grading.postExposure, "Luminosité (0 = celle de la scène)", -3f, 1f);
+            SliderOrScene(grading, grading.saturation, "Couleurs (0 = celles de la scène)", -100f, 50f);
         }
         if (!volume.isGlobal)
         {
@@ -404,6 +600,20 @@ public static class ToonAtmosphereTools
         if (EditorGUI.EndChangeCheck()) Set(owner, () => p.Override(v));
     }
 
+    // "0 = celle de la scène" : à 0, la valeur n'est plus imposée et le post-process de la scène reprend la main
+    // (imposer 0 effacerait l'exposition et la saturation du post-process toon)
+    private static void SliderOrScene(VolumeComponent owner, VolumeParameter<float> p, string label, float min, float max)
+    {
+        EditorGUI.BeginChangeCheck();
+        float v = EditorGUILayout.Slider(label, p.overrideState ? p.value : 0f, min, max);
+        if (EditorGUI.EndChangeCheck())
+            Set(owner, () =>
+            {
+                p.value = v;
+                p.overrideState = Mathf.Abs(v) > 1e-4f;
+            });
+    }
+
     private static void Float(VolumeComponent owner, FloatParameter p, string label)
     {
         EditorGUI.BeginChangeCheck();
@@ -428,8 +638,30 @@ public static class ToonAtmosphereTools
 
     // ---- Utilitaires ----
 
-    private static IEnumerable<Volume> FindVolumes() =>
-        Object.FindObjectsByType<Volume>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+    // Volumes de la scène active seulement : avec plusieurs scènes ouvertes, on ne touche pas aux autres
+    private static List<Volume> SceneVolumes() =>
+        Object.FindObjectsByType<Volume>(FindObjectsInactive.Include, FindObjectsSortMode.None)
+            .Where(v => v.gameObject.scene == UnityEngine.SceneManagement.SceneManager.GetActiveScene()).ToList();
+
+    private static bool HasAtmosphere(Volume v) => v.sharedProfile != null && v.sharedProfile.Has<ToonAtmosphere>();
+
+    // Calques dont les caméras du jeu lisent les ambiances (leur réglage Volume Mask, « Default » seulement par défaut) :
+    // une ambiance posée sur un autre calque est ignorée
+    public static int CameraVolumeMask()
+    {
+        int mask = 0;
+        foreach (var cam in Object.FindObjectsByType<Camera>(FindObjectsSortMode.None))
+            if (cam.cameraType == CameraType.Game && cam.TryGetComponent(out UniversalAdditionalCameraData data) && data.renderType == CameraRenderType.Base)
+                mask |= data.volumeLayerMask;
+        return mask != 0 ? mask : 1; // pas encore de caméra : celui d'une caméra neuve
+    }
+
+    public static int FirstLayer(int mask)
+    {
+        for (int i = 0; i < 32; i++)
+            if ((mask & (1 << i)) != 0) return i;
+        return 0;
+    }
 
     private static Bounds? GetSelectionBounds()
     {

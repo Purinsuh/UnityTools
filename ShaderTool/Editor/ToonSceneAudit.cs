@@ -31,7 +31,8 @@ public static class ToonSceneAudit
 
     private static List<Issue> issues;
     private static DateTime lastScan;
-    private static string lastScene;
+    // Scène analysée : son identifiant change aussi quand on rouvre la même scène (les objets analysés n'existent plus)
+    private static int lastSceneHandle;
     private static Vector2 scroll;
 
     private static readonly string[] BuiltInShaderPrefixes = { "Standard", "Legacy Shaders/", "Mobile/", "Nature/", "Autodesk Interactive", "Particles/Standard" };
@@ -47,11 +48,10 @@ public static class ToonSceneAudit
                 "Rouge = à corriger, orange = coûte cher en performances, bleu = conseil.",
                 MessageType.Info);
 
-        string scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
         if (GUILayout.Button("Analyser la scène", GUILayout.Height(32)))
             Scan();
         if (issues == null) return;
-        if (lastScene != scene)
+        if (lastSceneHandle != UnityEngine.SceneManagement.SceneManager.GetActiveScene().handle)
         {
             EditorGUILayout.HelpBox("La scène a changé depuis la dernière analyse : relance l'analyse.", MessageType.Warning);
             return;
@@ -75,8 +75,8 @@ public static class ToonSceneAudit
             : issue.severity == Severity.Performance ? "console.warnicon.sml" : "console.infoicon.sml";
         using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
         {
-            var title = EditorGUIUtility.IconContent(icon);
-            title.text = " " + issue.title + (issue.objects.Count > 0 ? " (" + issue.objects.Count + ")" : "");
+            // Nouveau GUIContent : celui d'IconContent est partagé avec le reste de l'éditeur, changer son texte le changerait partout
+            var title = new GUIContent(" " + issue.title + (issue.objects.Count > 0 ? " (" + issue.objects.Count + ")" : ""), EditorGUIUtility.IconContent(icon).image);
             EditorGUILayout.LabelField(title, EditorStyles.boldLabel);
             EditorGUILayout.LabelField(issue.explanation, EditorStyles.wordWrappedMiniLabel);
             EditorGUILayout.BeginHorizontal();
@@ -88,10 +88,7 @@ public static class ToonSceneAudit
             }
             if (issue.fix != null && GUILayout.Button(issue.fixLabel, GUILayout.MinWidth(90)))
             {
-                Undo.IncrementCurrentGroup();
-                Undo.SetCurrentGroupName("Vérifier la scène : " + issue.title);
-                issue.fix();
-                Undo.CollapseUndoOperations(Undo.GetCurrentGroup());
+                Fix(issue.title);
                 AssetDatabase.SaveAssets();
                 SceneView.RepaintAll();
                 Scan();
@@ -109,7 +106,7 @@ public static class ToonSceneAudit
     {
         issues = new List<Issue>();
         lastScan = DateTime.Now;
-        lastScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+        lastSceneHandle = UnityEngine.SceneManagement.SceneManager.GetActiveScene().handle;
         var renderers = Object.FindObjectsByType<Renderer>(FindObjectsSortMode.None).Where(r => r.enabled && r.gameObject.activeInHierarchy).ToList();
         FindCharacters();
 
@@ -124,6 +121,9 @@ public static class ToonSceneAudit
         CheckUnconvertedMaterials(renderers);
         CheckCameraAntialiasing();
         CheckAtmosphereInstalled();
+        CheckVolumesSeenByCamera();
+        CheckDayNight();
+        CheckMissingRamps(renderers);
         CheckDepthTexture(renderers);
         CheckIdleOutlinePass(renderers);
 
@@ -136,10 +136,12 @@ public static class ToonSceneAudit
             " objet(s)" + (i.fix != null ? " | correction : " + i.fixLabel : "") + " | " +
             string.Join(", ", i.objects.Where(o => o != null).Take(6).Select(o => o.name)));
 
-    // Applique la correction du point dont le titre contient le texte donné (même effet que le bouton « Corriger »)
+    // Applique la correction du point dont le titre contient le texte donné (même effet que le bouton « Corriger »).
+    // L'analyse est refaite juste avant : depuis la dernière, des objets ont pu être supprimés ou déjà corrigés.
     public static bool Fix(string titlePart)
     {
-        var issue = issues?.FirstOrDefault(i => i.fix != null && i.title.Contains(titlePart));
+        Scan();
+        var issue = issues.FirstOrDefault(i => i.fix != null && i.title.Contains(titlePart));
         if (issue == null) return false;
         Undo.IncrementCurrentGroup();
         Undo.SetCurrentGroupName("Vérifier la scène : " + issue.title);
@@ -246,26 +248,28 @@ public static class ToonSceneAudit
         }
         Add(new Issue
         {
-            severity = Severity.Performance,
+            severity = Severity.Advice,
             title = "Contour sur du décor",
-            explanation = "Ces objets ne semblent pas être des personnages, mais leur material dessine le contour des personnages : c'est une passe de dessin en plus. " +
-                          "Si c'est voulu, donne une partie au material (section Contour de l'onglet « 2 Régler ») et ce point disparaîtra.",
+            explanation = "Ces objets ne semblent pas être des personnages, mais leur material dessine un contour : c'est une passe de dessin en plus. " +
+                          "Si ton style met aussi un contour au décor, ignore ce conseil.",
             objects = gos,
             fixLabel = "Couper le contour",
             fix = () => SetOnMaterials(mats, "_Outline", 0f)
         });
     }
 
-    // Petits objets qui projettent une ombre de quelques pixels : chaque ombre a un coût
+    // Petits objets qui projettent une ombre : chaque ombre a un coût, pour quelques pixels si la caméra est loin
     private static void CheckTinyShadowCasters(List<Renderer> renderers)
     {
-        var tiny = renderers.Where(r => r.shadowCastingMode != ShadowCastingMode.Off && !(r is ParticleSystemRenderer)
-            && MaxSize(r) < TinyObjectSize && !IsCharacter(r)).ToList();
+        // « Ombre seulement » : objet invisible qui ne sert qu'à ça, on n'y touche pas
+        var tiny = renderers.Where(r => r.shadowCastingMode == ShadowCastingMode.On || r.shadowCastingMode == ShadowCastingMode.TwoSided)
+            .Where(r => !(r is ParticleSystemRenderer) && MaxSize(r) < TinyObjectSize && !IsCharacter(r)).ToList();
         Add(new Issue
         {
-            severity = Severity.Performance,
+            severity = Severity.Advice,
             title = "Petits objets qui projettent une ombre",
-            explanation = "Ces objets font moins de " + (TinyObjectSize * 100) + " cm : leur ombre ne fait que quelques pixels mais coûte un dessin de plus pour chaque ombre. " +
+            explanation = "Ces objets font moins de " + (TinyObjectSize * 100) + " cm : chaque ombre coûte un dessin de plus. Si la caméra en reste loin, leur ombre " +
+                          "ne fait que quelques pixels et peut être coupée ; de près (objets à ramasser, puzzle), garde-la. " +
                           "Les couper n'empêche pas les objets de recevoir les ombres des autres.",
             objects = tiny.Select(r => (Object)r.gameObject).ToList(),
             fixLabel = "Couper leurs ombres",
@@ -358,16 +362,18 @@ public static class ToonSceneAudit
     // Objets encore en Lit / autre shader URP : pas le style toon
     private static void CheckUnconvertedMaterials(List<Renderer> renderers)
     {
-        // Seulement les maillages opaques : particules, sprites, texte, vitres et feuillages découpés gardent leur shader
+        // Seulement les maillages opaques : particules, sprites, texte, vitres et feuillages découpés gardent leur shader,
+        // comme les materials sans éclairage (Unlit : écrans, néons), que l'onglet Convertir laisse aussi de côté
         var gos = renderers.Where(r => (r is MeshRenderer || r is SkinnedMeshRenderer) && r.sharedMaterials.Any(m => m != null && m.shader != null && m.shader.isSupported
             && m.renderQueue < 2450 && !ToolShaders.Contains(m.shader.name) && !m.shader.name.StartsWith("Hidden/") && !m.shader.name.StartsWith("Skybox/")
-            && !m.shader.name.StartsWith("TextMeshPro") && !BuiltInShaderPrefixes.Any(p => m.shader.name.StartsWith(p))))
+            && !m.shader.name.StartsWith("TextMeshPro") && m.shader.name.IndexOf("Unlit", StringComparison.OrdinalIgnoreCase) < 0
+            && !BuiltInShaderPrefixes.Any(p => m.shader.name.StartsWith(p))))
             .Select(r => (Object)r.gameObject).ToList();
         Add(new Issue
         {
             severity = Severity.Advice,
             title = "Objets pas encore en style toon",
-            explanation = "Ces objets utilisent un autre shader (Lit, Unlit...). C'est normal pour certains effets, sinon convertis-les dans l'onglet « 1 Convertir ».",
+            explanation = "Ces objets utilisent un autre shader (Lit, Simple Lit...). C'est normal pour certains effets, sinon convertis-les dans l'onglet « 1 Convertir ».",
             objects = gos
         });
     }
@@ -451,6 +457,73 @@ public static class ToonSceneAudit
                     EditorUtility.SetDirty(m);
                 }
             }
+        });
+    }
+
+    // Volume (ambiance, post-process) sur un calque que les caméras ne lisent pas (leur réglage Volume Mask) : il ne
+    // s'affiche pas, sans aucun message d'Unity
+    private static void CheckVolumesSeenByCamera()
+    {
+        int mask = ToonAtmosphereTools.CameraVolumeMask();
+        int target = ToonAtmosphereTools.FirstLayer(mask);
+        var unseen = Object.FindObjectsByType<Volume>(FindObjectsSortMode.None)
+            .Where(v => v.isActiveAndEnabled && (mask & (1 << v.gameObject.layer)) == 0).ToList();
+        Add(new Issue
+        {
+            severity = Severity.Error,
+            title = "Ambiances que la caméra ne voit pas",
+            explanation = "La caméra ne lit que les ambiances et post-process de certains calques (son réglage Volume Mask, « Default » par défaut). " +
+                          "Ces volumes sont sur un autre calque : ils ne s'affichent pas. Les corriger les met sur le calque « " + LayerMask.LayerToName(target) + " ».",
+            objects = unseen.Select(v => (Object)v.gameObject).ToList(),
+            fixLabel = "Corriger le calque",
+            fix = () =>
+            {
+                foreach (var v in unseen)
+                {
+                    Undo.RecordObject(v.gameObject, "Calque de l'ambiance");
+                    v.gameObject.layer = target;
+                }
+            }
+        });
+    }
+
+    // Jour / nuit : un seul doit piloter la scène, et son soleil doit pouvoir changer
+    private static void CheckDayNight()
+    {
+        var dayNights = Object.FindObjectsByType<ToonDayNight>(FindObjectsSortMode.None).Where(d => d.isActiveAndEnabled).ToList();
+        if (dayNights.Count > 1)
+            Add(new Issue
+            {
+                severity = Severity.Error,
+                title = "Plusieurs jour / nuit",
+                explanation = "Plusieurs composants jour / nuit sont allumés : ils se contredisent (le soleil, l'ambiance et les ombres des materials suivent le dernier). N'en garde qu'un.",
+                objects = dayNights.Select(d => (Object)d.gameObject).ToList()
+            });
+        Add(new Issue
+        {
+            severity = Severity.Error,
+            title = "Soleil précalculé avec le jour / nuit",
+            explanation = "En mode Baked, la lumière du soleil est figée dans les lightmaps : la nuit ne peut pas la changer. " +
+                          "Passe-le en Mixed ou Realtime (Inspector de la lumière > Mode), puis refais l'éclairage précalculé.",
+            objects = dayNights.Where(d => d.MainLight != null && d.MainLight.lightmapBakeType == LightmapBakeType.Baked)
+                .Select(d => (Object)d.MainLight.gameObject).Distinct().ToList()
+        });
+    }
+
+    // Ramp activée mais texture absente (supprimée ?) : la texture blanche par défaut efface toutes les ombres
+    private static void CheckMissingRamps(List<Renderer> renderers)
+    {
+        var mats = new HashSet<Material>(renderers.SelectMany(r => r.sharedMaterials)
+            .Where(m => IsToon(m) && m.GetFloat("_UseRamp") > 0.5f && m.GetTexture("_RampMap") == null));
+        Add(new Issue
+        {
+            severity = Severity.Error,
+            title = "Ombres effacées (ramp manquante)",
+            explanation = "Ces materials utilisent une ramp, mais sa texture manque (supprimée ?) : ils n'ont plus d'ombre. " +
+                          "Corriger repasse leurs ombres en 2 tons ; tu peux leur redonner une ramp dans l'onglet « 2 Régler » (section Ombres).",
+            objects = renderers.Where(r => r.sharedMaterials.Any(mats.Contains)).Select(r => (Object)r.gameObject).ToList(),
+            fixLabel = "Ombres en 2 tons",
+            fix = () => SetOnMaterials(mats, "_UseRamp", 0f)
         });
     }
 

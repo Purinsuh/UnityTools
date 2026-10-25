@@ -41,6 +41,8 @@ public class ShaderToolsWindow : EditorWindow
         Selection.selectionChanged += OnSelectionChanged;
         EditorApplication.hierarchyChanged += OnHierarchyChanged;
         ObjectChangeEvents.changesPublished += OnObjectChangesPublished;
+        // Ctrl+Z d'une conversion ou d'un retour : l'historique (un fichier) change sans toucher à la hiérarchie
+        Undo.undoRedoPerformed += MarkSceneDataDirty;
         SceneView.duringSceneGui += OnSceneGUI;
         // Le survol des lignes de la liste des parties allume les objets dans la vue Scene
         wantsMouseMove = true;
@@ -54,6 +56,7 @@ public class ShaderToolsWindow : EditorWindow
         Selection.selectionChanged -= OnSelectionChanged;
         EditorApplication.hierarchyChanged -= OnHierarchyChanged;
         ObjectChangeEvents.changesPublished -= OnObjectChangesPublished;
+        Undo.undoRedoPerformed -= MarkSceneDataDirty;
         SceneView.duringSceneGui -= OnSceneGUI;
         SetHighlight(null);
     }
@@ -163,7 +166,7 @@ public class ShaderToolsWindow : EditorWindow
     private const int TabConvert = 0, TabSettings = 1, TabAtmosphere = 2, TabDayNight = 3, TabRamp = 4, TabHistory = 5, TabAudit = 6, TabProject = 7;
 
     // =====================================================================
-    // Onglet 5 : jour / nuit de la scene active (composant ToonDayNight)
+    // Onglet 4 : jour / nuit de la scene active (composant ToonDayNight)
     // =====================================================================
 
     private void DrawDayNightTab()
@@ -171,16 +174,38 @@ public class ShaderToolsWindow : EditorWindow
         TabHelp("Fait passer toute la scène du jour à la nuit : ombres des materials, ciel, soleil, lumière ambiante, reflets.\n" +
             "1. Clique sur « Ajouter le jour / nuit » (une fois par scène).\n" +
             "2. Utilise les boutons Jour / Crépuscule / Nuit, ou le curseur.\n" +
-            "Les couleurs de jour et de nuit se règlent sur le composant (bouton en bas).");
+            "3. En plein jour (ou en pleine nuit), règle le soleil, l'ambiance et les reflets (fenêtre Lighting) comme d'habitude : " +
+            "ce sont les valeurs de jour (ou de nuit) qui changent. Les autres réglages sont sur le composant (bouton en bas).");
 
-        var dayNight = FindFirstObjectByType<ToonDayNight>();
+        // Désactivés compris : un jour / nuit éteint ferait croire qu'il n'y en a pas, et on en ajouterait un deuxième
+        var all = FindObjectsByType<ToonDayNight>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+        var enabled = all.Where(d => d.isActiveAndEnabled).ToList();
+        var dayNight = enabled.FirstOrDefault() ?? all.FirstOrDefault();
         if (dayNight == null)
         {
-            EditorGUILayout.HelpBox("Aucun composant ToonDayNight dans la scene.", MessageType.None);
-            if (GUILayout.Button("Ajouter le jour / nuit a la scene", GUILayout.Height(30)))
-                CreateDayNight();
+            EditorGUILayout.HelpBox("Pas encore de jour / nuit dans la scène.", MessageType.None);
+            using (new EditorGUI.DisabledScope(EditorApplication.isPlaying))
+                if (GUILayout.Button("Ajouter le jour / nuit à la scène", GUILayout.Height(30)))
+                    CreateDayNight();
             return;
         }
+        if (!dayNight.isActiveAndEnabled)
+        {
+            var parent = dayNight.transform.parent;
+            bool parentOff = parent != null && !parent.gameObject.activeInHierarchy;
+            EditorGUILayout.HelpBox("Le jour / nuit « " + dayNight.name + " » est désactivé" +
+                (parentOff ? " (un de ses parents est désactivé)" : "") + " : la scène reste de jour.", MessageType.Warning);
+            if (!parentOff && GUILayout.Button("Réactiver", GUILayout.Height(26)))
+            {
+                Undo.RecordObjects(new Object[] { dayNight, dayNight.gameObject }, "Réactiver le jour / nuit");
+                dayNight.enabled = true;
+                dayNight.gameObject.SetActive(true);
+            }
+            return;
+        }
+        if (enabled.Count > 1)
+            EditorGUILayout.HelpBox("Plusieurs jour / nuit sont allumés (" + string.Join(", ", enabled.Select(d => "« " + d.name + " »")) +
+                ") : ils se contredisent, n'en garde qu'un.", MessageType.Warning);
 
         EditorGUI.BeginChangeCheck();
         float night = EditorGUILayout.Slider("Nuit", dayNight.night, 0f, 1f);
@@ -189,22 +214,73 @@ public class ShaderToolsWindow : EditorWindow
 
         EditorGUILayout.BeginHorizontal();
         if (GUILayout.Button("Jour", GUILayout.Height(28))) SetNight(dayNight, 0f);
-        if (GUILayout.Button("Crepuscule", GUILayout.Height(28))) SetNight(dayNight, 0.5f);
+        if (GUILayout.Button("Crépuscule", GUILayout.Height(28))) SetNight(dayNight, 0.5f);
         if (GUILayout.Button("Nuit", GUILayout.Height(28))) SetNight(dayNight, 1f);
         EditorGUILayout.EndHorizontal();
 
+        // Entre le jour et la nuit, le soleil est calculé : un changement à la main ne peut pas être gardé
+        if (dayNight.night > 0f && dayNight.night < 1f && !dayNight.LightIsUpToDate())
+        {
+            EditorGUILayout.HelpBox("Le soleil a été changé à la main entre le jour et la nuit : il sera recalculé. " +
+                "Pour le régler, mets-toi en plein jour ou en pleine nuit.", MessageType.Warning);
+            if (GUILayout.Button("Recalculer maintenant")) SetNight(dayNight, dayNight.night);
+        }
+
+        // Ce que la nuit change dans la scène, et ce qui l'en empêche
         EditorGUILayout.Space();
-        if (GUILayout.Button("Selectionner le composant (couleurs, intensites...)"))
+        EditorGUILayout.LabelField("Ce qui suit la nuit", EditorStyles.boldLabel);
+        var sun = dayNight.MainLight;
+        if (sun == null)
+            DayNightStatus(false, "Soleil : aucun",
+                "Aucune lumière n'est reliée au composant : seule l'ambiance change. Relie le soleil (lumière directionnelle) sur le composant.");
+        else if (sun.lightmapBakeType == LightmapBakeType.Baked)
+            DayNightStatus(false, "Soleil « " + sun.name + " » : précalculé",
+                "En mode Baked, sa lumière est figée dans les lightmaps : la nuit ne peut pas la changer. Passe-le en Mixed ou Realtime.");
+        else
+            DayNightStatus(true, "Soleil « " + sun.name + " »");
+        var sky = RenderSettings.skybox;
+        if (sky != null && sky.shader != null && sky.shader.name == "Custom/ToonSky")
+            DayNightStatus(true, "Ciel « " + sky.name + " »");
+        else
+            DayNightStatus(false, "Ciel " + (sky != null ? "« " + sky.name + " »" : "absent") + " : reste de jour",
+                "Le ciel ne suit la nuit qu'avec un material Custom/ToonSky (fait à partir d'une cubemap), à mettre dans Lighting > Environment > Skybox Material.");
+        if (dayNight.DrivesAmbient)
+        {
+            if (RenderSettings.ambientMode == AmbientMode.Flat)
+                DayNightStatus(true, "Lumière ambiante");
+            else
+                DayNightStatus(false, "Lumière ambiante : source changée",
+                    "Elle a été mise sur « " + (RenderSettings.ambientMode == AmbientMode.Trilight ? "Gradient" : RenderSettings.ambientMode.ToString()) +
+                    " » dans Lighting : le jour / nuit la remettra en couleur unie. Pour garder ta source, décoche « Drive Ambient » sur le composant.");
+        }
+
+        EditorGUILayout.Space();
+        if (GUILayout.Button("Sélectionner le composant (couleurs, intensités...)"))
         {
             Selection.activeGameObject = dayNight.gameObject;
             EditorGUIUtility.PingObject(dayNight);
         }
     }
 
+    // Ligne d'état du jour / nuit : ✔ en vert si ça suit la nuit, sinon alerte et explication
+    private static void DayNightStatus(bool ok, string title, string problem = null)
+    {
+        if (ok)
+        {
+            var previous = GUI.contentColor;
+            GUI.contentColor = new Color(0.4f, 0.85f, 0.4f);
+            EditorGUILayout.LabelField("✔  " + title);
+            GUI.contentColor = previous;
+            return;
+        }
+        EditorGUILayout.LabelField(new GUIContent(" " + title, EditorGUIUtility.IconContent("console.warnicon.sml").image));
+        EditorGUILayout.LabelField(problem, EditorStyles.wordWrappedMiniLabel);
+    }
+
     private static void SetNight(ToonDayNight dayNight, float night)
     {
         // Le composant modifie aussi la lumiere et les reglages d'eclairage de la scene : on les inclut dans le Ctrl+Z
-        var light = new SerializedObject(dayNight).FindProperty("mainLight").objectReferenceValue as Light;
+        var light = dayNight.MainLight;
         var undoTargets = new List<Object> { dayNight };
         if (light != null) undoTargets.Add(light);
         Undo.RecordObjects(undoTargets.ToArray(), "Jour / Nuit");
@@ -212,7 +288,8 @@ public class ShaderToolsWindow : EditorWindow
         dayNight.Apply();
         EditorUtility.SetDirty(dayNight);
         if (light != null) EditorUtility.SetDirty(light);
-        UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(dayNight.gameObject.scene);
+        if (!EditorApplication.isPlaying)
+            UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(dayNight.gameObject.scene);
         SceneView.RepaintAll();
     }
 
@@ -241,6 +318,11 @@ public class ShaderToolsWindow : EditorWindow
         so.FindProperty("dayLightIntensity").floatValue = sunIntensity;
         so.FindProperty("dayAmbient").colorValue = currentAmbient;
         so.FindProperty("dayReflectionIntensity").floatValue = currentReflections;
+        // Nuit tirée du jour de la scène (mêmes proportions que les valeurs par défaut) : une scène déjà sombre
+        // ne s'éclaircit pas la nuit
+        so.FindProperty("nightLightIntensity").floatValue = sunIntensity * 0.75f;
+        so.FindProperty("nightAmbient").colorValue = new Color(currentAmbient.r * 0.52f, currentAmbient.g * 0.55f, currentAmbient.b * 0.75f);
+        so.FindProperty("nightReflectionIntensity").floatValue = currentReflections * 0.2f;
         so.ApplyModifiedPropertiesWithoutUndo();
         go.SetActive(true);
         Undo.RegisterCreatedObjectUndo(go, "Ajouter le jour / nuit");
@@ -290,10 +372,31 @@ public class ShaderToolsWindow : EditorWindow
     private List<Material> GetCompatibleMaterials()
     {
         // Meme logique que la Conversion : enfants inclus et tous les slots de material
-        return GetSelectedMaterials()
+        var mats = GetSelectedMaterials()
             .Where(m => m.shader != null && (m.shader.name == ShaderFlat || m.shader.name == ShaderTextured || m.shader.name == ShaderToon))
             .OrderBy(m => m.name)
             .ToList();
+        return WithoutInheritingVariants(mats);
+    }
+
+    // Variante "sans contour" (yeux) selectionnee avec son material d'origine : elle en herite deja tout. La regler
+    // aussi la detacherait (chaque reglage ecrit sur une variante devient le sien et ne suit plus l'original).
+    // Seule (l'oeil selectionne a part), elle reste reglable.
+    public static List<Material> WithoutInheritingVariants(List<Material> mats) =>
+        mats.Where(m => !(IsNoOutlineVariant(m) && m.parent != null && mats.Contains(m.parent))).ToList();
+
+    // Valeurs differentes entre les materials selectionnes : le champ affiche "-" comme l'Inspector
+    // (sinon il montre la valeur du premier, comme si tous l'avaient)
+    private static bool Mixed<T>(List<Material> targets, string property, System.Func<Material, T> get) =>
+        targets.Where(m => m.HasProperty(property)).Select(get).Distinct().Skip(1).Any();
+
+    // Liseré Depth et silhouette du contour lisent la profondeur de la scene : sans elle, ils se trompent
+    private static void DrawDepthWarning(string what)
+    {
+        if (UnityEngine.Rendering.Universal.UniversalRenderPipeline.asset is UnityEngine.Rendering.Universal.UniversalRenderPipelineAsset urp
+            && !urp.supportsCameraDepthTexture)
+            EditorGUILayout.HelpBox("La texture de profondeur est coupée dans les réglages URP : " + what +
+                " Active-la dans l'onglet « Préparer le projet ».", MessageType.Warning);
     }
 
     private void DrawSettingsTab()
@@ -401,6 +504,21 @@ public class ShaderToolsWindow : EditorWindow
                 "et c'est là que se trouvent la plupart des pixels de l'écran : autant ne pas le calculer."), presetForDecor);
         }
 
+        // Surfaces fines vues des deux cotes (rideau, feuille, tissu, meche) : sinon elles disparaissent vues de dos.
+        // Sur un personnage, couvre aussi les taches sombres du contour a l'interieur des vetements.
+        if (reference.HasProperty("_Cull"))
+        {
+            bool twoSided = reference.GetFloat("_Cull") < 0.5f;
+            EditorGUI.showMixedValue = Mixed(mats, "_Cull", m => m.GetFloat("_Cull") < 0.5f);
+            EditorGUI.BeginChangeCheck();
+            twoSided = EditorGUILayout.ToggleLeft(new GUIContent("Deux faces (rideaux, feuilles, tissus, mèches)",
+                "Pour les surfaces fines vues des deux côtés : sans ça, elles disparaissent vues de dos. " +
+                "Sur un personnage, cache aussi les taches sombres du contour à l'intérieur des vêtements."), twoSided);
+            EditorGUI.showMixedValue = false;
+            if (EditorGUI.EndChangeCheck())
+                SetFloatWithKeywords(mats, "_Cull", twoSided ? 0f : 2f, "Deux faces");
+        }
+
         if (Section("Ombres", "Ombres", "Couleur des ombres, netteté de la limite ombre / lumière, ombres projetées."))
         {
             DrawToggle(mats, reference, "_UseRamp", "Utiliser une Ramp");
@@ -465,7 +583,10 @@ public class ShaderToolsWindow : EditorWindow
                 DrawFloatSlider(mats, reference, "_RimLightAlign", "Cote eclaire uniquement", 0f, 1f);
                 DrawFloatSlider(mats, reference, "_RimAlbedoTint", "Teinte par la couleur de base", 0f, 1f);
                 if (reference.GetFloat("_Rim") > 1.5f)
+                {
                     DrawFloatSlider(mats, reference, "_RimDepthThreshold", "Ecart de profondeur min", 0.01f, 2f);
+                    DrawDepthWarning("le liseré « Depth » s'allume alors sur tout l'objet.");
+                }
             }
         }
 
@@ -510,7 +631,7 @@ public class ShaderToolsWindow : EditorWindow
             if (reference.HasProperty("_UseEmission") && reference.GetFloat("_UseEmission") > 0.5f)
             {
                 DrawColor(mats, reference, "_EmissionColor", "Couleur (HDR, au-dessus du seuil du bloom = brille)", true);
-                DrawTexture(mats, reference, "_EmissionMap", "Masque (blanc = brille)");
+                DrawTexture(mats, reference, "_EmissionMap", "Texture (noir = ne brille pas)");
             }
         }
 
@@ -598,17 +719,9 @@ public class ShaderToolsWindow : EditorWindow
                 EditorGUILayout.LabelField("Tout le personnage", EditorStyles.miniBoldLabel);
                 DrawFloatSlider(mats, reference, "_OutlineTextureTint", "Teinte par la texture", 0f, 1f);
                 DrawFloatSlider(mats, reference, "_OutlineDistance", "Distance de reference (m)", 0.5f, 20f);
-                // Une surface simple face (tissu, meche) laisse voir la coque du contour quand on la voit de dos :
-                // l'afficher des deux cotes la recouvre (et bouche les trous du vetement).
-                if (reference.HasProperty("_Cull"))
-                {
-                    bool twoSided = reference.GetFloat("_Cull") < 0.5f;
-                    EditorGUI.BeginChangeCheck();
-                    twoSided = EditorGUILayout.Toggle(new GUIContent("Deux faces (tissus, meches)",
-                        "A cocher si des taches sombres apparaissent sur l'interieur des vetements ou des cheveux vus de dos."), twoSided);
-                    if (EditorGUI.EndChangeCheck())
-                        SetFloatWithKeywords(mats, "_Cull", twoSided ? 0f : 2f, "Deux faces");
-                }
+                // Taches sombres a l'interieur des vetements vus de dos : case "Deux faces" en haut de l'onglet
+                if (mats.Any(m => m.HasProperty("_OutlineOuterFade") && m.GetFloat("_OutlineOuterFade") > 0f))
+                    DrawDepthWarning("la « silhouette extérieure plus claire » ne sait plus quels traits sont à l'extérieur.");
                 DrawOutlineNormalsButton();
             }
         }
@@ -1145,6 +1258,7 @@ public class ShaderToolsWindow : EditorWindow
             foreach (string path in models)
                 ToonOutlineNormals.SetMarked(path, !allMarked);
             SceneView.RepaintAll();
+            GUIUtility.ExitGUI(); // le modele vient d'etre reimporte : la mise en page de cette image ne correspond plus
         }
     }
 
@@ -1154,8 +1268,10 @@ public class ShaderToolsWindow : EditorWindow
     {
         if (!reference.HasProperty(property)) return;
         bool current = reference.GetFloat(property) > 0.5f;
+        EditorGUI.showMixedValue = Mixed(targets, property, m => m.GetFloat(property) > 0.5f);
         EditorGUI.BeginChangeCheck();
         bool newValue = EditorGUILayout.Toggle(label, current);
+        EditorGUI.showMixedValue = false;
         if (EditorGUI.EndChangeCheck())
             SetFloatWithKeywords(targets, property, newValue ? 1f : 0f, label);
     }
@@ -1164,8 +1280,10 @@ public class ShaderToolsWindow : EditorWindow
     {
         if (!reference.HasProperty(property)) return;
         int current = Mathf.RoundToInt(reference.GetFloat(property));
+        EditorGUI.showMixedValue = Mixed(targets, property, m => Mathf.RoundToInt(m.GetFloat(property)));
         EditorGUI.BeginChangeCheck();
         int newValue = EditorGUILayout.Popup(label, current, options);
+        EditorGUI.showMixedValue = false;
         if (EditorGUI.EndChangeCheck())
             SetFloatWithKeywords(targets, property, newValue, label);
     }
@@ -1186,8 +1304,10 @@ public class ShaderToolsWindow : EditorWindow
     // Comme DrawTexture, mais regle aussi la disposition (ramp simple ou atlas) lue par le shader
     private void DrawRampTextureField(List<Material> targets, Material reference)
     {
+        EditorGUI.showMixedValue = Mixed(targets, "_RampMap", m => m.GetTexture("_RampMap"));
         EditorGUI.BeginChangeCheck();
-        var newValue = (Texture2D)EditorGUILayout.ObjectField("Ramp / atlas (onglet Ramp)", reference.GetTexture("_RampMap"), typeof(Texture2D), false);
+        var newValue = (Texture2D)EditorGUILayout.ObjectField("Ramp / atlas (onglet Ramps)", reference.GetTexture("_RampMap"), typeof(Texture2D), false);
+        EditorGUI.showMixedValue = false;
         if (EditorGUI.EndChangeCheck())
         {
             foreach (var mat in targets)
@@ -1205,8 +1325,10 @@ public class ShaderToolsWindow : EditorWindow
     {
         if (!reference.HasProperty(property)) return;
         Texture current = reference.GetTexture(property);
+        EditorGUI.showMixedValue = Mixed(targets, property, m => m.GetTexture(property));
         EditorGUI.BeginChangeCheck();
         Texture newValue = (Texture)EditorGUILayout.ObjectField(label, current, typeof(Texture2D), false);
+        EditorGUI.showMixedValue = false;
         if (EditorGUI.EndChangeCheck())
         {
             foreach (var mat in targets)
@@ -1306,6 +1428,8 @@ public class ShaderToolsWindow : EditorWindow
                 ramp = SaveRampTexture(MakeGradient(preset.rampColors, preset.rampTimes, preset.rampHardEdges), rampPath, 256, preset.rampHardEdges);
         }
 
+        // Groupe d'annulation a part : sinon Ctrl+Z annulerait aussi la derniere action faite avant
+        Undo.IncrementCurrentGroup();
         Undo.SetCurrentGroupName("Prereglage " + preset.label);
         int undoGroup = Undo.GetCurrentGroup();
         foreach (var mat in mats)
@@ -1352,8 +1476,10 @@ public class ShaderToolsWindow : EditorWindow
     {
         if (!reference.HasProperty(property)) return;
         float current = reference.GetFloat(property);
+        EditorGUI.showMixedValue = Mixed(targets, property, m => m.GetFloat(property));
         EditorGUI.BeginChangeCheck();
         float newValue = EditorGUILayout.Slider(label, current, min, max);
+        EditorGUI.showMixedValue = false;
         if (EditorGUI.EndChangeCheck())
         {
             foreach (var mat in targets)
@@ -1371,8 +1497,10 @@ public class ShaderToolsWindow : EditorWindow
     {
         if (!reference.HasProperty(property)) return;
         Color current = reference.GetColor(property);
+        EditorGUI.showMixedValue = Mixed(targets, property, m => m.GetColor(property));
         EditorGUI.BeginChangeCheck();
         Color newValue = EditorGUILayout.ColorField(new GUIContent(label), current, true, false, hdr);
+        EditorGUI.showMixedValue = false;
         if (EditorGUI.EndChangeCheck())
         {
             foreach (var mat in targets)
@@ -1422,36 +1550,19 @@ public class ShaderToolsWindow : EditorWindow
         var previouslySelected = new HashSet<Material>(materialEntries.Where(e => e.selected).Select(e => e.material));
 
         materialEntries.Clear();
-        var map = new Dictionary<Material, MaterialEntry>();
-
-        Renderer[] renderers = FindObjectsByType<Renderer>(FindObjectsSortMode.None);
-        foreach (var r in renderers)
+        foreach (var (material, renderers, reason) in CollectSceneMaterials())
         {
-            foreach (var m in r.sharedMaterials)
+            var entry = new MaterialEntry
             {
-                if (m == null) continue;
-
-                MaterialEntry entry;
-                if (!map.TryGetValue(m, out entry))
-                {
-                    entry = new MaterialEntry { material = m };
-                    entry.ignoreReason = GetIgnoreReason(m);
-                    entry.alreadyConverted = targetShader != null && m.shader == targetShader;
-                    map[m] = entry;
-                    materialEntries.Add(entry);
-                }
-                entry.renderers.Add(r);
-            }
-        }
-
-        foreach (var entry in materialEntries)
-        {
-            // Particules, sprites, traits, texte... : ToonAdvanced est fait pour des maillages
-            if (entry.ignoreReason == null && entry.renderers.Any(r => !(r is MeshRenderer || r is SkinnedMeshRenderer)))
-                entry.ignoreReason = "Particules / sprite / texte";
+                material = material,
+                renderers = renderers,
+                ignoreReason = reason,
+                alreadyConverted = targetShader != null && material.shader == targetShader,
+            };
+            materialEntries.Add(entry);
             entry.selected = previouslySelected.Contains(entry.material) && !entry.Ignored && !entry.alreadyConverted;
 
-            var objNames = entry.renderers.Select(r => r.gameObject.name).Distinct().ToList();
+            var objNames = entry.renderers.Select(r => r.gameObject.name + (r.gameObject.activeInHierarchy ? "" : " (désactivé)")).Distinct().ToList();
             entry.objectsLabel = string.Join(", ", objNames.Take(3));
             if (objNames.Count > 3) entry.objectsLabel += " (+" + (objNames.Count - 3) + " autres)";
             entry.searchText = (entry.material.name + " " + string.Join(" ", objNames)).ToLowerInvariant();
@@ -1460,16 +1571,46 @@ public class ShaderToolsWindow : EditorWindow
         materialEntries = materialEntries.OrderBy(e => e.material.name).ToList();
     }
 
+    // Chaque material des scenes ouvertes, ses objets, et la raison de le laisser de cote (null s'il est convertible).
+    // Utilisable par script (tests).
+    public static List<(Material material, List<Renderer> renderers, string ignoreReason)> CollectSceneMaterials()
+    {
+        var map = new Dictionary<Material, List<Renderer>>();
+        // Objets desactives compris (piece cachee, objet qui apparait plus tard) : sinon ils garderaient l'ancien material
+        foreach (var r in FindObjectsByType<Renderer>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+        {
+            // Objets d'editeur caches (apercus...) : pas dans la scene
+            if (!r.gameObject.scene.IsValid() || (r.gameObject.hideFlags & HideFlags.DontSave) != 0) continue;
+            foreach (var m in r.sharedMaterials)
+            {
+                if (m == null) continue;
+                if (!map.TryGetValue(m, out var list)) map[m] = list = new List<Renderer>();
+                if (!list.Contains(r)) list.Add(r); // un objet qui a ce material sur deux emplacements n'est compte qu'une fois
+            }
+        }
+        return map.Select(pair =>
+        {
+            string reason = GetIgnoreReason(pair.Key);
+            // Particules, sprites, traits, texte... : ToonAdvanced est fait pour des maillages
+            if (reason == null && pair.Value.Any(r => !(r is MeshRenderer || r is SkinnedMeshRenderer)))
+                reason = "Particules / sprite / texte";
+            return (pair.Key, pair.Value, reason);
+        }).ToList();
+    }
+
     // ToonAdvanced est opaque et sans decoupe : un material transparent ou decoupe (feuillage, grillage, meches)
     // deviendrait un bloc plein. Couvre URP (_Surface, _AlphaClip), Built-in (_Mode) et la file de rendu.
-    private static string GetIgnoreReason(Material m)
+    public static string GetIgnoreReason(Material m)
     {
         bool transparent = (m.HasProperty("_Surface") && m.GetFloat("_Surface") > 0.5f)
             || (m.HasProperty("_Mode") && m.GetFloat("_Mode") >= 2f) || m.renderQueue > 2500;
         if (transparent) return "Transparent";
         bool cutout = (m.HasProperty("_AlphaClip") && m.GetFloat("_AlphaClip") > 0.5f) || m.IsKeywordEnabled("_ALPHATEST_ON")
             || (m.HasProperty("_Mode") && Mathf.Approximately(m.GetFloat("_Mode"), 1f)) || m.renderQueue >= 2450;
-        if (cutout) return "Decoupe (alpha)";
+        if (cutout) return "Découpe (alpha)";
+        // Ecrans, neons, hologrammes, ciels : volontairement sans eclairage, ils deviendraient ombres
+        if (m.shader != null && m.shader.name.IndexOf("Unlit", System.StringComparison.OrdinalIgnoreCase) >= 0)
+            return "Sans éclairage (Unlit)";
         return null;
     }
 
@@ -1528,7 +1669,7 @@ public class ShaderToolsWindow : EditorWindow
         targetShader = (Shader)EditorGUILayout.ObjectField(new GUIContent("Shader cible", "ToonAdvanced par défaut"), targetShader, typeof(Shader), false);
         if (EditorGUI.EndChangeCheck())
             sceneDataDirty = true; // le statut "deja converti" depend du shader cible
-        if (GUILayout.Button("Rafraichir", GUILayout.Width(80)))
+        if (GUILayout.Button("Rafraîchir", GUILayout.Width(80)))
         {
             MarkSceneDataDirty();
         }
@@ -1549,24 +1690,24 @@ public class ShaderToolsWindow : EditorWindow
 
         if (materialEntries.Count == 0)
         {
-            EditorGUILayout.HelpBox("Aucun material trouve. Clique sur Rafraichir apres avoir ouvert/modifie la scene.", MessageType.Info);
+            EditorGUILayout.HelpBox("Aucun material trouvé. Clique sur Rafraîchir après avoir ouvert ou modifié la scène.", MessageType.Info);
             return;
         }
 
         EditorGUILayout.BeginHorizontal();
         // Les deux boutons agissent sur les lignes affichees : filtrer puis "Tout selectionner" = selection ciblee
-        if (GUILayout.Button("Tout selectionner (eligibles)"))
+        if (GUILayout.Button("Tout sélectionner (éligibles)"))
         {
             foreach (var e in conversionView)
                 e.selected = !e.Ignored && !e.alreadyConverted;
         }
-        if (GUILayout.Button("Tout deselectionner"))
+        if (GUILayout.Button("Tout désélectionner"))
         {
             foreach (var e in conversionView)
                 e.selected = false;
         }
         EditorGUILayout.EndHorizontal();
-        EditorGUILayout.LabelField(conversionView.Count + " / " + materialEntries.Count + " materials affiches", EditorStyles.miniLabel);
+        EditorGUILayout.LabelField(conversionView.Count + " / " + materialEntries.Count + " materials affichés", EditorStyles.miniLabel);
 
         EditorGUILayout.Space();
         scroll = EditorGUILayout.BeginScrollView(scroll);
@@ -1583,8 +1724,15 @@ public class ShaderToolsWindow : EditorWindow
 
         EditorGUILayout.Space();
         int selectedCount = materialEntries.Count(e => e.selected);
-        EditorGUI.BeginDisabledGroup(selectedCount == 0 || targetShader == null);
-        if (GUILayout.Button("Convertir la selection (" + selectedCount + ")", GUILayout.Height(30)))
+        // En mode Play, les changements sur les objets sont perdus a la sortie (les materials crees, eux, resteraient)
+        if (EditorApplication.isPlayingOrWillChangePlaymode)
+            EditorGUILayout.HelpBox("Quitte le mode Play pour convertir : les changements faits pendant le jeu sont perdus à la sortie.", MessageType.Warning);
+        // Objet d'une scène sans fichier : l'historique le note sans scène, il le retrouve seulement si la scène est
+        // enregistrée avant d'être fermée
+        else if (string.IsNullOrEmpty(UnityEngine.SceneManagement.SceneManager.GetActiveScene().path))
+            EditorGUILayout.HelpBox("Scène jamais enregistrée : enregistre-la (Ctrl+S) avant de convertir, pour que l'onglet Historique retrouve ses objets.", MessageType.Warning);
+        EditorGUI.BeginDisabledGroup(selectedCount == 0 || targetShader == null || EditorApplication.isPlayingOrWillChangePlaymode);
+        if (GUILayout.Button("Convertir la sélection (" + selectedCount + ")", GUILayout.Height(30)))
         {
             ConvertSelected();
         }
@@ -1644,10 +1792,10 @@ public class ShaderToolsWindow : EditorWindow
             string statusColorHex = entry.alreadyConverted ? "#5FD068"
                 : entry.Ignored ? "#9E9E9E"
                 : "#64B5F6";
-            string status = entry.Ignored ? entry.ignoreReason + " - ignore"
-                : entry.alreadyConverted ? "Deja converti"
-                : "Pret a convertir";
-            if (isHierarchySelected) status += " - SELECTIONNE";
+            string status = entry.Ignored ? entry.ignoreReason + " - ignoré"
+                : entry.alreadyConverted ? "Déjà converti"
+                : "Prêt à convertir";
+            if (isHierarchySelected) status += " - SÉLECTIONNÉ";
             EditorGUILayout.LabelField(entry.material.name + "  [ <color=" + statusColorHex + ">" + status + "</color> ]", richBoldLabel);
 
             EditorGUILayout.LabelField("Objets : " + entry.objectsLabel, EditorStyles.boldLabel);
@@ -1661,62 +1809,86 @@ public class ShaderToolsWindow : EditorWindow
 
     private void ConvertSelected()
     {
-        if (!materialsFolder.StartsWith("Assets"))
+        string folder = NormalizeAssetsFolder(materialsFolder);
+        if (folder == null)
         {
-            EditorUtility.DisplayDialog("Dossier invalide", "Le dossier de sortie doit etre dans Assets.", "OK");
+            EditorUtility.DisplayDialog("Dossier invalide", "Le dossier de sortie doit être dans Assets (ex. Assets/ShaderTools/Materials).", "OK");
             return;
         }
-        // Premiere utilisation dans un projet : le dossier n'existe pas encore, on le cree
-        EnsureFolderExists(materialsFolder);
+        materialsFolder = folder;
+        var items = materialEntries.Where(e => e.selected && !e.Ignored && !e.alreadyConverted)
+            .Select(e => (e.material, e.renderers)).ToList();
+        int converted = ConvertMaterials(items, targetShader, folder);
 
+        EditorUtility.DisplayDialog("Conversion terminée", converted + " material(s) converti(s) vers " + targetShader.name + ".\n\n" +
+            "Pense à enregistrer la scène (Ctrl+S).\n" +
+            "Ctrl+Z pour annuler dans l'immédiat, ou l'onglet Historique plus tard (même après avoir rouvert le projet).", "OK");
+
+        MarkSceneDataDirty();
+    }
+
+    // "Assets/Dossier" nettoye (barres, espaces) ; null s'il n'est pas dans Assets
+    public static string NormalizeAssetsFolder(string folder)
+    {
+        folder = (folder ?? "").Trim().Replace('\\', '/').TrimEnd('/');
+        return folder == "Assets" || folder.StartsWith("Assets/") ? folder : null;
+    }
+
+    // Convertit chaque material (et le remplace sur ses objets) ; renvoie le nombre de materials convertis.
+    // Utilisable par script (tests).
+    public static int ConvertMaterials(List<(Material original, List<Renderer> renderers)> items, Shader target, string folder)
+    {
+        // Premiere utilisation dans un projet : le dossier n'existe pas encore, on le cree
+        EnsureFolderExists(folder);
         var history = GetOrCreateHistory();
 
-        Undo.SetCurrentGroupName("Convertir vers " + targetShader.name);
+        // Groupe d'annulation a part : sinon Ctrl+Z annulerait aussi la derniere action faite avant la conversion
+        Undo.IncrementCurrentGroup();
+        Undo.SetCurrentGroupName("Convertir vers " + target.name);
         int undoGroup = Undo.GetCurrentGroup();
+        // L'historique suit le Ctrl+Z : une conversion annulee puis refaite (Ctrl+Y) garde ses lignes
+        Undo.RecordObject(history, "Convertir vers " + target.name);
 
         int converted = 0;
-
-        foreach (var entry in materialEntries)
+        foreach (var (original, renderers) in items)
         {
-            if (!entry.selected || entry.Ignored || entry.alreadyConverted) continue;
-
-            Material original = entry.material;
-            // Prefixe propre au shader cible : sans ca, convertir vers un autre shader reutiliserait
-            // (et modifierait) les materials M_Cel_ deja utilises par d'autres scenes.
-            string newMatPath = materialsFolder + "/" + GetMaterialPrefix(targetShader) + GetSourceName(original) + ".mat";
+            if (original == null) continue;
+            string newMatPath = ConvertedPath(folder, target, original, history);
 
             Material celMat = AssetDatabase.LoadAssetAtPath<Material>(newMatPath);
             bool isNewMaterial = celMat == null;
             if (isNewMaterial)
-            {
-                celMat = new Material(targetShader);
-                AssetDatabase.CreateAsset(celMat, newMatPath);
-                Undo.RegisterCreatedObjectUndo(celMat, "Creer " + celMat.name);
-            }
+                celMat = new Material(target);
             else
             {
                 Undo.RecordObject(celMat, "Modifier " + celMat.name);
-                celMat.shader = targetShader;
+                celMat.shader = target;
             }
 
             CopyBaseColor(original, celMat);
-
-            // Un objet qui brillait (emission du Lit) continue de briller apres conversion
-            if (original.IsKeywordEnabled("_EMISSION") && celMat.HasProperty("_UseEmission"))
-            {
-                celMat.SetFloat("_UseEmission", 1f);
-                celMat.SetColor("_EmissionColor", original.GetColor("_EmissionColor"));
-                if (original.HasProperty("_EmissionMap"))
-                    celMat.SetTexture("_EmissionMap", original.GetTexture("_EmissionMap"));
-            }
+            CopyCulling(original, celMat);
+            CopyEmission(original, celMat);
 
             // Synchronise les mots-cles avec les valeurs des [Toggle] / [KeywordEnum] du shader
-            if (isNewMaterial || celMat.HasProperty("_UseEmission"))
-                MaterialEditor.ApplyMaterialPropertyDrawers(celMat);
+            MaterialEditor.ApplyMaterialPropertyDrawers(celMat);
 
-            EditorUtility.SetDirty(celMat);
+            if (isNewMaterial)
+            {
+                // Fichier cree une fois le material rempli : Unity peut le relire depuis le disque juste apres sa
+                // creation, ce qui effacerait tout ce qu'on y mettrait ensuite.
+                // Pas dans le Ctrl+Z : Unity effacerait l'objet en memoire en gardant le fichier (material casse).
+                // Ctrl+Z remet les materials d'origine sur les objets ; le fichier converti reste et sera repris.
+                AssetDatabase.CreateAsset(celMat, newMatPath);
+                RecordSource(history, celMat, original);
+            }
+            else
+            {
+                // Material converti par une version precedente de l'outil : son origine est notee des maintenant
+                if (GetRecordedSource(history, celMat) == null) RecordSource(history, celMat, original);
+                EditorUtility.SetDirty(celMat);
+            }
 
-            foreach (var r in entry.renderers)
+            foreach (var r in renderers)
             {
                 if (r == null) continue;
                 Undo.RecordObject(r, "Assigner " + celMat.name);
@@ -1733,20 +1905,60 @@ public class ShaderToolsWindow : EditorWindow
                 EditorUtility.SetDirty(r);
 
                 if (PrefabUtility.IsPartOfPrefabInstance(r.gameObject))
-                {
                     PrefabUtility.RecordPrefabInstancePropertyModifications(r);
-                }
             }
-
             converted++;
         }
 
         SaveHistory(history);
         Undo.CollapseUndoOperations(undoGroup);
+        return converted;
+    }
 
-        EditorUtility.DisplayDialog("Conversion terminee", converted + " material(s) converti(s) vers " + targetShader.name + ".\n\nCtrl+Z pour annuler dans l'immediat, ou l'onglet Historique plus tard (meme apres avoir rouvert le projet).", "OK");
+    // ---- Un material converti par material d'origine ----
+    // Deux originaux du meme nom (Wood.mat dans deux packs) ne doivent pas partager le meme material converti :
+    // le second ecraserait la texture du premier. L'origine est notee dans l'historique (pas dans le .meta du
+    // material : l'ecrire le recharge depuis le disque et efface ce qu'on vient d'y mettre).
 
-        MarkSceneDataDirty();
+    // Fichier + objet dans le fichier (un modele FBX contient plusieurs materials)
+    private static string SourceId(Material m) =>
+        AssetDatabase.TryGetGUIDAndLocalFileIdentifier(m, out string guid, out long id) ? guid + ":" + id : null;
+
+    private static string GetRecordedSource(MaterialConversionHistory history, Material converted) =>
+        history.sources.FirstOrDefault(s => s.convertedMaterial == converted)?.sourceId;
+
+    private static void RecordSource(MaterialConversionHistory history, Material converted, Material original)
+    {
+        string id = SourceId(original);
+        if (id == null) return; // material sans fichier (cree par script) : rien a noter
+        history.sources.RemoveAll(s => s.convertedMaterial == null || s.convertedMaterial == converted);
+        history.sources.Add(new MaterialConversionHistory.Source { convertedMaterial = converted, sourceId = id });
+    }
+
+    // Le material converti deja cree pour cet original (reconvertir le met a jour), sinon un nom libre
+    private static string ConvertedPath(string folder, Shader target, Material original, MaterialConversionHistory history)
+    {
+        string basePath = folder + "/" + GetMaterialPrefix(target) + SafeFileName(GetSourceName(original));
+        string id = SourceId(original);
+        for (int n = 1; ; n++)
+        {
+            string path = basePath + (n == 1 ? "" : "_" + n) + ".mat";
+            var existing = AssetDatabase.LoadAssetAtPath<Material>(path);
+            if (existing == null) return path;
+            string recorded = GetRecordedSource(history, existing);
+            // Material converti par une version precedente (sans origine notee) : l'historique dit s'il vient d'ailleurs
+            bool sameSource = recorded != null ? recorded == id
+                : !history.entries.Any(e => e.convertedMaterial == existing && e.originalMaterial != null && e.originalMaterial != original);
+            if (sameSource) return path;
+        }
+    }
+
+    // Nom utilisable comme fichier (ex. "lambert2:SG" des modeles Maya)
+    private static string SafeFileName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        string safe = new string((name ?? "").Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim().TrimEnd('.');
+        return safe.Length == 0 ? "Material" : safe;
     }
 
     // Noms de la texture / couleur de base selon l'origine du material :
@@ -1781,6 +1993,41 @@ public class ShaderToolsWindow : EditorWindow
             }
             return;
         }
+    }
+
+    // Double face ("Render Face : Both" d'URP, double face des glTF) : sinon tissus et feuilles se trouent
+    private static void CopyCulling(Material source, Material target)
+    {
+        if (!target.HasProperty("_Cull")) return;
+        foreach (string name in new[] { "_Cull", "_CullMode" })
+        {
+            if (!source.HasProperty(name)) continue;
+            target.SetFloat("_Cull", source.GetFloat(name));
+            return;
+        }
+    }
+
+    // Un objet qui brillait continue de briller apres conversion (URP / Built-in : _EmissionColor, glTF : emissiveFactor)
+    private static void CopyEmission(Material source, Material target)
+    {
+        if (!target.HasProperty("_UseEmission")) return;
+        Color color = Color.black;
+        Texture map = null;
+        if (source.IsKeywordEnabled("_EMISSION") && source.HasProperty("_EmissionColor"))
+        {
+            color = source.GetColor("_EmissionColor");
+            map = source.HasProperty("_EmissionMap") ? source.GetTexture("_EmissionMap") : null;
+        }
+        else if (source.HasProperty("emissiveFactor"))
+        {
+            color = source.GetColor("emissiveFactor");
+            map = source.HasProperty("emissiveTexture") ? source.GetTexture("emissiveTexture") : null;
+        }
+        // Emission noire : rien ne brille, pas la peine de payer l'effet
+        if (color.maxColorComponent <= 0f) return;
+        target.SetFloat("_UseEmission", 1f);
+        target.SetColor("_EmissionColor", color);
+        target.SetTexture("_EmissionMap", map);
     }
 
     // Material range DANS un modele (glb, fbx...) : noms souvent generiques ("material_0") et identiques
@@ -1825,12 +2072,21 @@ public class ShaderToolsWindow : EditorWindow
         public MaterialConversionHistory.Entry entry;
         public Renderer resolvedRenderer;
         public bool selected;
+        public string missing; // pourquoi l'objet n'est pas la (null s'il est retrouve)
+    }
+
+    // Objets convertis dans des scenes fermees : une ligne par scene (sinon des centaines de lignes "introuvable")
+    private class ClosedSceneGroup
+    {
+        public string scenePath; // vide : scene supprimee ou jamais enregistree
+        public List<MaterialConversionHistory.Entry> entries = new List<MaterialConversionHistory.Entry>();
     }
 
     private List<HistoryRow> historyRows = new List<HistoryRow>();
+    private List<ClosedSceneGroup> closedSceneGroups = new List<ClosedSceneGroup>();
     private float historyRowHeight = 44f;
 
-    private MaterialConversionHistory GetOrCreateHistory()
+    private static MaterialConversionHistory GetOrCreateHistory()
     {
         var history = AssetDatabase.LoadAssetAtPath<MaterialConversionHistory>(HistoryAssetPath);
         if (history == null)
@@ -1843,13 +2099,13 @@ public class ShaderToolsWindow : EditorWindow
         return history;
     }
 
-    private void SaveHistory(MaterialConversionHistory history)
+    private static void SaveHistory(MaterialConversionHistory history)
     {
         EditorUtility.SetDirty(history);
         AssetDatabase.SaveAssets();
     }
 
-    private void RecordHistoryEntry(MaterialConversionHistory history, Renderer r, int slotIndex, Material convertedMaterial, Material originalMaterial)
+    private static void RecordHistoryEntry(MaterialConversionHistory history, Renderer r, int slotIndex, Material convertedMaterial, Material originalMaterial)
     {
         string globalId = GlobalObjectId.GetGlobalObjectIdSlow(r).ToString();
 
@@ -1875,6 +2131,7 @@ public class ShaderToolsWindow : EditorWindow
     private void RefreshHistory()
     {
         historyRows.Clear();
+        closedSceneGroups.Clear();
         var history = AssetDatabase.LoadAssetAtPath<MaterialConversionHistory>(HistoryAssetPath);
         if (history == null) return;
 
@@ -1883,37 +2140,85 @@ public class ShaderToolsWindow : EditorWindow
         // ou par un Revert Unity natif sur un prefab), l'entree est obsolete et on la retire
         // plutot que de continuer a l'afficher indefiniment.
         var stale = new List<MaterialConversionHistory.Entry>();
+        bool idsUpdated = false;
 
         foreach (var e in history.entries)
         {
-            Renderer resolved = null;
-            GlobalObjectId id;
-            if (GlobalObjectId.TryParse(e.globalId, out id))
+            if (!GlobalObjectId.TryParse(e.globalId, out GlobalObjectId id))
             {
-                var obj = GlobalObjectId.GlobalObjectIdentifierToObjectSlow(id);
-                resolved = obj as Renderer;
+                historyRows.Add(new HistoryRow { entry = e, missing = "identifiant illisible" });
+                continue;
+            }
+            var resolved = GlobalObjectId.GlobalObjectIdentifierToObjectSlow(id) as Renderer;
+            if (resolved == null && id.identifierType == 2 && id.assetGUID.Empty())
+            {
+                resolved = FindInSavedScenes(e, id);
+                idsUpdated |= resolved != null;
             }
 
             if (resolved != null)
             {
                 Material[] mats = resolved.sharedMaterials;
                 bool stillConverted = e.slotIndex >= 0 && e.slotIndex < mats.Length && mats[e.slotIndex] == e.convertedMaterial;
-                if (!stillConverted)
-                {
-                    stale.Add(e);
-                    continue;
-                }
+                if (stillConverted) historyRows.Add(new HistoryRow { entry = e, resolvedRenderer = resolved });
+                else stale.Add(e);
+                continue;
             }
 
-            historyRows.Add(new HistoryRow { entry = e, resolvedRenderer = resolved });
+            // Objet de scene : sa scene est fermee (regroupe par scene), ou il a ete supprime de la scene
+            if (id.identifierType == 2)
+            {
+                string scenePath = id.assetGUID.Empty() ? "" : AssetDatabase.GUIDToAssetPath(id.assetGUID);
+                if (string.IsNullOrEmpty(scenePath) || !UnityEngine.SceneManagement.SceneManager.GetSceneByPath(scenePath).isLoaded)
+                {
+                    var group = closedSceneGroups.FirstOrDefault(g => g.scenePath == scenePath);
+                    if (group == null) closedSceneGroups.Add(group = new ClosedSceneGroup { scenePath = scenePath });
+                    group.entries.Add(e);
+                }
+                else
+                    historyRows.Add(new HistoryRow { entry = e, missing = "n'est plus dans la scène" });
+            }
+            else
+                historyRows.Add(new HistoryRow { entry = e, missing = "prefab ou modèle supprimé" });
         }
 
-        if (stale.Count > 0)
+        if (stale.Count > 0 || idsUpdated)
         {
             foreach (var e in stale)
                 history.entries.Remove(e);
             SaveHistory(history);
         }
+    }
+
+    // Objet converti dans une scene pas encore enregistree : son identifiant n'avait pas de fichier de scene. Une fois
+    // la scene enregistree, l'objet garde son numero : on le cherche dans les scenes ouvertes, et l'entree est corrigee.
+    private static Renderer FindInSavedScenes(MaterialConversionHistory.Entry e, GlobalObjectId id)
+    {
+        for (int i = 0; i < UnityEngine.SceneManagement.SceneManager.sceneCount; i++)
+        {
+            var scene = UnityEngine.SceneManagement.SceneManager.GetSceneAt(i);
+            if (!scene.isLoaded || string.IsNullOrEmpty(scene.path)) continue;
+            string candidate = "GlobalObjectId_V1-2-" + AssetDatabase.AssetPathToGUID(scene.path) + "-" + id.targetObjectId + "-" + id.targetPrefabId;
+            if (GlobalObjectId.TryParse(candidate, out GlobalObjectId inScene) && GlobalObjectId.GlobalObjectIdentifierToObjectSlow(inScene) is Renderer r)
+            {
+                e.globalId = candidate;
+                return r;
+            }
+        }
+        return null;
+    }
+
+    // Retire des lignes de l'historique (Ctrl+Z les remet)
+    private void ForgetEntries(IEnumerable<MaterialConversionHistory.Entry> entries, string undoName)
+    {
+        var history = AssetDatabase.LoadAssetAtPath<MaterialConversionHistory>(HistoryAssetPath);
+        if (history == null) return;
+        Undo.RecordObject(history, undoName);
+        foreach (var e in entries.ToList())
+            history.entries.Remove(e);
+        SaveHistory(history);
+        historyDirty = true;
+        Repaint();
     }
 
     private void DrawHistoryTab()
@@ -1922,7 +2227,7 @@ public class ShaderToolsWindow : EditorWindow
             "(Ctrl+Z, lui, est perdu à la fermeture). Fonctionne aussi sur les prefabs.\n" +
             "Coche les objets puis « Revenir au material d'origine ».");
 
-        if (GUILayout.Button("Rafraichir l'historique"))
+        if (GUILayout.Button("Rafraîchir l'historique"))
         {
             historyDirty = true;
             Repaint();
@@ -1930,19 +2235,58 @@ public class ShaderToolsWindow : EditorWindow
 
         EditorGUILayout.Space();
 
+        if (historyRows.Count == 0 && closedSceneGroups.Count == 0)
+        {
+            EditorGUILayout.HelpBox("Aucun historique pour l'instant. Il se remplit automatiquement à chaque conversion.", MessageType.None);
+            return;
+        }
+
+        // Scènes fermées : on les ouvre pour revenir en arrière sur leurs objets
+        if (closedSceneGroups.Count > 0)
+        {
+            EditorGUILayout.LabelField("Dans des scènes fermées", EditorStyles.boldLabel);
+            ClosedSceneGroup toForgetGroup = null;
+            foreach (var group in closedSceneGroups)
+            {
+                bool exists = !string.IsNullOrEmpty(group.scenePath);
+                EditorGUILayout.BeginHorizontal();
+                EditorGUILayout.LabelField((exists ? "« " + Path.GetFileNameWithoutExtension(group.scenePath) + " »" : "Scène supprimée (ou jamais enregistrée)") +
+                    " : " + group.entries.Count + " objet(s)");
+                using (new EditorGUI.DisabledScope(!exists || EditorApplication.isPlaying))
+                {
+                    if (GUILayout.Button(new GUIContent("Ouvrir", "Ouvre cette scène pour revenir aux materials d'origine de ses objets"), GUILayout.Width(60)))
+                    {
+                        if (UnityEditor.SceneManagement.EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo())
+                            UnityEditor.SceneManagement.EditorSceneManager.OpenScene(group.scenePath);
+                        historyDirty = true;
+                        GUIUtility.ExitGUI();
+                    }
+                }
+                if (GUILayout.Button(new GUIContent("Oublier", "Retire ces objets de l'historique (Ctrl+Z pour annuler)"), GUILayout.Width(60)))
+                    toForgetGroup = group;
+                EditorGUILayout.EndHorizontal();
+            }
+            if (toForgetGroup != null)
+            {
+                ForgetEntries(toForgetGroup.entries, "Oublier l'historique d'une scène");
+                GUIUtility.ExitGUI();
+            }
+            EditorGUILayout.Space();
+        }
+
         if (historyRows.Count == 0)
         {
-            EditorGUILayout.HelpBox("Aucun historique pour l'instant. Il se remplit automatiquement a chaque conversion.", MessageType.None);
+            EditorGUILayout.HelpBox("Aucun objet converti dans les scènes ouvertes.", MessageType.None);
             return;
         }
 
         EditorGUILayout.BeginHorizontal();
-        if (GUILayout.Button("Tout selectionner (trouves)"))
+        if (GUILayout.Button("Tout sélectionner (trouvés)"))
         {
             foreach (var row in historyRows)
-                row.selected = row.resolvedRenderer != null;
+                row.selected = CanRevert(row);
         }
-        if (GUILayout.Button("Tout deselectionner"))
+        if (GUILayout.Button("Tout désélectionner"))
         {
             foreach (var row in historyRows)
                 row.selected = false;
@@ -1966,19 +2310,10 @@ public class ShaderToolsWindow : EditorWindow
         EditorGUILayout.EndScrollView();
 
         if (toForget != null)
-        {
-            var history = AssetDatabase.LoadAssetAtPath<MaterialConversionHistory>(HistoryAssetPath);
-            if (history != null)
-            {
-                history.entries.Remove(toForget.entry);
-                SaveHistory(history);
-            }
-            historyDirty = true;
-            Repaint();
-        }
+            ForgetEntries(new[] { toForget.entry }, "Oublier " + toForget.entry.objectNameHint);
 
         EditorGUILayout.Space();
-        int selectedCount = historyRows.Count(r => r.selected);
+        int selectedCount = historyRows.Count(r => r.selected && CanRevert(r));
         EditorGUI.BeginDisabledGroup(selectedCount == 0);
         if (GUILayout.Button("Revenir au material d'origine (" + selectedCount + ")", GUILayout.Height(30)))
         {
@@ -2002,21 +2337,22 @@ public class ShaderToolsWindow : EditorWindow
             GUI.backgroundColor = previousBgHistory;
             EditorGUILayout.BeginHorizontal();
 
-            EditorGUI.BeginDisabledGroup(row.resolvedRenderer == null);
-            row.selected = EditorGUILayout.Toggle(row.selected, GUILayout.Width(20));
+            EditorGUI.BeginDisabledGroup(!CanRevert(row));
+            row.selected = EditorGUILayout.Toggle(row.selected && CanRevert(row), GUILayout.Width(20));
             EditorGUI.EndDisabledGroup();
 
             EditorGUILayout.BeginVertical();
 
             string objectLabel = row.resolvedRenderer != null
                 ? row.resolvedRenderer.gameObject.name
-                : row.entry.objectNameHint + "  (introuvable dans la scene active)";
-            if (isHierarchySelected) objectLabel += "  - SELECTIONNE";
+                : row.entry.objectNameHint + "  (" + row.missing + ")";
+            if (isHierarchySelected) objectLabel += "  - SÉLECTIONNÉ";
             EditorGUILayout.LabelField(objectLabel, EditorStyles.boldLabel);
 
             string convertedName = row.entry.convertedMaterial != null ? row.entry.convertedMaterial.name : "?";
-            string originalName = row.entry.originalMaterial != null ? row.entry.originalMaterial.name : "?";
-            EditorGUILayout.LabelField("Actuel : " + convertedName + "   ->   Origine : " + originalName, EditorStyles.miniLabel);
+            // Material d'origine supprimé depuis : y revenir laisserait l'objet sans material
+            string originalName = row.entry.originalMaterial != null ? row.entry.originalMaterial.name : "supprimé, retour impossible";
+            EditorGUILayout.LabelField("Actuel : " + convertedName + "   →   Origine : " + originalName, EditorStyles.miniLabel);
 
             EditorGUILayout.EndVertical();
 
@@ -2031,20 +2367,25 @@ public class ShaderToolsWindow : EditorWindow
         return forget;
     }
 
+    private static bool CanRevert(HistoryRow row) => row.resolvedRenderer != null && row.entry.originalMaterial != null;
+
     private void RevertSelectedHistory()
     {
         var history = AssetDatabase.LoadAssetAtPath<MaterialConversionHistory>(HistoryAssetPath);
         if (history == null) return;
 
+        // Groupe d'annulation a part, avec l'historique : Ctrl+Z remet les materials convertis et leurs lignes
+        Undo.IncrementCurrentGroup();
         Undo.SetCurrentGroupName("Revenir au material d'origine");
         int undoGroup = Undo.GetCurrentGroup();
+        Undo.RecordObject(history, "Revenir au material d'origine");
 
         int reverted = 0;
         var toRemove = new List<MaterialConversionHistory.Entry>();
 
         foreach (var row in historyRows)
         {
-            if (!row.selected || row.resolvedRenderer == null) continue;
+            if (!row.selected || !CanRevert(row)) continue;
 
             Renderer r = row.resolvedRenderer;
             Undo.RecordObject(r, "Revenir au material d'origine");
@@ -2072,13 +2413,15 @@ public class ShaderToolsWindow : EditorWindow
 
         Undo.CollapseUndoOperations(undoGroup);
 
-        EditorUtility.DisplayDialog("Reversion terminee", reverted + " objet(s) revenu(s) a leur material d'origine.", "OK");
+        EditorUtility.DisplayDialog("Retour terminé", reverted + " objet(s) revenu(s) à leur material d'origine.\n\n" +
+            "Pense à enregistrer la scène (Ctrl+S). Ctrl+Z pour annuler.", "OK");
 
         MarkSceneDataDirty();
+        GUIUtility.ExitGUI();
     }
 
     // =====================================================================
-    // Onglet 4 : generateur de ramp (texture degrade lue par Custom/ToonAdvanced)
+    // Onglet Ramps : generateur de ramp (texture degrade lue par Custom/ToonAdvanced)
     // Gauche = cote a l'ombre, droite = cote eclaire, milieu = limite ombre/lumiere.
     // Le degrade est memorise dans le fichier importe : on peut recharger une ramp pour la retoucher.
     // =====================================================================
@@ -2121,7 +2464,7 @@ public class ShaderToolsWindow : EditorWindow
             "Les styles de base de l'onglet 2 utilisent déjà des ramps prêtes : cet onglet est facultatif.");
 
         EditorGUI.BeginChangeCheck();
-        rampToLoad = (Texture2D)EditorGUILayout.ObjectField(new GUIContent("Retoucher", "Glisser une ramp ou un atlas cree par cet outil pour modifier ses degrades"), rampToLoad, typeof(Texture2D), false);
+        rampToLoad = (Texture2D)EditorGUILayout.ObjectField(new GUIContent("Retoucher", "Glisser une ramp ou un atlas créé par cet outil pour modifier ses dégradés"), rampToLoad, typeof(Texture2D), false);
         if (EditorGUI.EndChangeCheck() && rampToLoad != null)
             LoadRamp(rampToLoad);
 
@@ -2134,7 +2477,7 @@ public class ShaderToolsWindow : EditorWindow
 
     private void DrawSingleRampSection()
     {
-        EditorGUILayout.LabelField("Partir d'un modele", EditorStyles.miniBoldLabel);
+        EditorGUILayout.LabelField("Partir d'un modèle", EditorStyles.miniBoldLabel);
         EditorGUILayout.BeginHorizontal();
         foreach (var preset in ToonPresets.Where(p => p.rampName != null))
         {
@@ -2156,9 +2499,10 @@ public class ShaderToolsWindow : EditorWindow
         EditorGUILayout.EndHorizontal();
 
         EditorGUILayout.Space();
-        rampGradient = EditorGUILayout.GradientField("Degrade", rampGradient, GUILayout.Height(28));
+        rampGradient = EditorGUILayout.GradientField("Dégradé", rampGradient, GUILayout.Height(28));
+        rampHardEdges = SyncHardEdges(rampHardEdges, new[] { rampGradient });
         EditorGUI.BeginChangeCheck();
-        rampHardEdges = EditorGUILayout.Toggle(new GUIContent("Bandes nettes", "Gradient en mode Fixed + texture en filtrage Point : transitions franches facon ZZZ."), rampHardEdges);
+        rampHardEdges = EditorGUILayout.Toggle(new GUIContent("Bandes nettes", "Transitions franches façon ZZZ : dégradé en mode Fixed + texture en filtrage Point."), rampHardEdges);
         if (EditorGUI.EndChangeCheck())
             rampGradient.mode = rampHardEdges ? GradientMode.Fixed : GradientMode.Blend;
         rampWidth = EditorGUILayout.IntSlider("Largeur (pixels)", rampWidth, 16, 512);
@@ -2166,27 +2510,93 @@ public class ShaderToolsWindow : EditorWindow
         rampFolder = EditorGUILayout.TextField("Dossier de sortie", rampFolder);
 
         EditorGUILayout.Space();
-        string path = rampFolder + "/" + rampName + ".png";
-        bool exists = AssetDatabase.LoadAssetAtPath<Texture2D>(path) != null;
-        if (exists)
-            EditorGUILayout.HelpBox("'" + rampName + ".png' existe deja : il sera mis a jour (les materials qui l'utilisent aussi).", MessageType.None);
-
+        string path = RampOutputPath(rampName, out bool exists, out bool foreign);
         var toonMats = GetCompatibleMaterials().Where(m => m.shader.name == ShaderToon).ToList();
 
-        EditorGUILayout.BeginHorizontal();
-        if (GUILayout.Button(exists ? "Mettre a jour la texture" : "Generer la texture", GUILayout.Height(28)))
+        using (new EditorGUI.DisabledScope(path == null))
         {
-            var tex = SaveRampTexture(rampGradient, path, rampWidth, rampHardEdges);
-            EditorGUIUtility.PingObject(tex);
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button(exists ? "Mettre à jour la texture" : "Générer la texture", GUILayout.Height(28)) && ConfirmOverwrite(path, foreign))
+            {
+                var tex = SaveRampTexture(rampGradient, path, rampWidth, rampHardEdges);
+                EditorGUIUtility.PingObject(tex);
+                ShowRampReport(0);
+                GUIUtility.ExitGUI();
+            }
+            using (new EditorGUI.DisabledScope(toonMats.Count == 0))
+            {
+                if (GUILayout.Button("Générer et appliquer à la sélection (" + toonMats.Count + ")", GUILayout.Height(28)) && ConfirmOverwrite(path, foreign))
+                {
+                    var tex = SaveRampTexture(rampGradient, path, rampWidth, rampHardEdges);
+                    AssignRamp(toonMats, tex, "Appliquer la ramp " + rampName);
+                    ShowRampReport(toonMats.Count);
+                    GUIUtility.ExitGUI();
+                }
+            }
+            EditorGUILayout.EndHorizontal();
         }
-        EditorGUI.BeginDisabledGroup(toonMats.Count == 0);
-        if (GUILayout.Button("Generer et appliquer a la selection (" + toonMats.Count + ")", GUILayout.Height(28)))
+    }
+
+    // Fichier de sortie d'une ramp (null si le nom ou le dossier ne vont pas : l'explication est affichée).
+    // exists : le fichier est déjà là ; foreign : il ne vient pas de ce générateur (il serait écrasé)
+    private string RampOutputPath(string name, out bool exists, out bool foreign)
+    {
+        exists = foreign = false;
+        string folder = NormalizeAssetsFolder(rampFolder);
+        if (folder == null)
         {
-            var tex = SaveRampTexture(rampGradient, path, rampWidth, rampHardEdges);
-            AssignRamp(toonMats, tex, "Appliquer la ramp " + rampName);
+            EditorGUILayout.HelpBox("Le dossier de sortie doit être dans le projet (il commence par « Assets »).", MessageType.Error);
+            return null;
         }
-        EditorGUI.EndDisabledGroup();
-        EditorGUILayout.EndHorizontal();
+        if (string.IsNullOrWhiteSpace(name) || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name != name.Trim() || name.EndsWith("."))
+        {
+            EditorGUILayout.HelpBox("Nom impossible pour un fichier : évite \\ / : * ? \" < > |, et les espaces ou le point à la fin.", MessageType.Error);
+            return null;
+        }
+        string path = folder + "/" + name + ".png";
+        var importer = AssetImporter.GetAtPath(path) as TextureImporter;
+        exists = importer != null;
+        foreign = exists && !IsGeneratedRamp(importer);
+        if (foreign)
+            EditorGUILayout.HelpBox("« " + name + ".png » existe déjà et n'a pas été créé par ce générateur : il serait remplacé.", MessageType.Warning);
+        else if (exists)
+            EditorGUILayout.HelpBox("« " + name + ".png » existe déjà : il sera mis à jour, et les materials qui l'utilisent suivront.", MessageType.None);
+        return path;
+    }
+
+    private static bool IsGeneratedRamp(TextureImporter importer) =>
+        importer != null && !string.IsNullOrEmpty(importer.userData) && (importer.userData.Contains("\"colors\"") || importer.userData.Contains("\"names\""));
+
+    private static bool ConfirmOverwrite(string path, bool foreign) =>
+        !foreign || EditorUtility.DisplayDialog("Remplacer la texture ?",
+            "« " + Path.GetFileName(path) + " » n'a pas été créé par ce générateur. Le remplacer par la ramp ? (Ctrl+Z ne le ramènera pas)",
+            "Remplacer", "Annuler");
+
+    // « Bandes nettes » et le mode des dégradés restent d'accord : un dégradé passé en Fixed (ou en Blend) dans son
+    // éditeur change la case, et la case vaut pour tous les dégradés. Sinon le fichier serait filtré d'une façon et
+    // retouché (Retoucher) de l'autre. Renvoie la valeur de la case.
+    private static bool SyncHardEdges(bool hardEdges, IEnumerable<Gradient> gradients)
+    {
+        var list = gradients.Where(g => g != null).ToList();
+        var changed = list.FirstOrDefault(g => g.mode != (hardEdges ? GradientMode.Fixed : GradientMode.Blend));
+        if (changed == null) return hardEdges;
+        hardEdges = changed.mode == GradientMode.Fixed;
+        foreach (var g in list) g.mode = hardEdges ? GradientMode.Fixed : GradientMode.Blend;
+        return hardEdges;
+    }
+
+    // Après l'enregistrement d'une ramp : materials dont la ligne a disparu, sinon combien l'ont reçue ou la suivent
+    private void ShowRampReport(int applied)
+    {
+        if (lastRampLost.Count > 0)
+            EditorUtility.DisplayDialog("Ramp mise à jour",
+                lastRampLost.Count + " material(s) utilisaient une ligne qui n'existe plus : ils passent sur la première ligne. " +
+                "Choisis-leur une ligne dans l'onglet 2 Régler (section Ombres).\n\n" +
+                string.Join("\n", lastRampLost.Take(15).Select(m => m.name)) + (lastRampLost.Count > 15 ? "\n..." : ""), "OK");
+        else if (applied > 0)
+            ShowNotification(new GUIContent("Appliquée à " + applied + " material(s)"));
+        else if (lastRampUsers > 0)
+            ShowNotification(new GUIContent(lastRampUsers + " material(s) l'utilisent : ils suivent"));
     }
 
     private static void AssignRamp(List<Material> mats, Texture2D tex, string undoName)
@@ -2205,16 +2615,16 @@ public class ShaderToolsWindow : EditorWindow
 
     private void LoadRamp(Texture2D texture)
     {
-        var importer = AssetImporter.GetAtPath(AssetDatabase.GetAssetPath(texture)) as TextureImporter;
-        if (importer == null || string.IsNullOrEmpty(importer.userData))
+        var atlas = ReadAtlasData(texture);
+        var single = atlas == null ? ReadRampData(AssetImporter.GetAtPath(AssetDatabase.GetAssetPath(texture)) as TextureImporter) : null;
+        if (atlas == null && single == null)
         {
-            EditorUtility.DisplayDialog("Ramp", "Cette texture n'a pas ete creee avec le generateur : impossible de retrouver son degrade.", "OK");
+            EditorUtility.DisplayDialog("Ramp", "Cette texture n'a pas été créée avec le générateur : impossible de retrouver son dégradé.", "OK");
             return;
         }
         rampFolder = Path.GetDirectoryName(AssetDatabase.GetAssetPath(texture)).Replace('\\', '/');
         rampWidth = texture.width;
 
-        var atlas = ReadAtlasData(texture);
         if (atlas != null)
         {
             atlasRows = new List<RampAtlasRow>();
@@ -2236,12 +2646,26 @@ public class ShaderToolsWindow : EditorWindow
             return;
         }
 
-        var data = JsonUtility.FromJson<RampData>(importer.userData);
-        rampGradient = MakeGradient(data.colors, data.times, data.hardEdges);
-        rampHardEdges = data.hardEdges;
+        rampGradient = MakeGradient(single.colors, single.times, single.hardEdges);
+        rampHardEdges = single.hardEdges;
         rampName = texture.name;
         rampMode = 0;
     }
+
+    // Dégradé d'une ramp simple mémorisé dans le fichier (null si ce n'en est pas une, ou si les infos sont abîmées)
+    private static RampData ReadRampData(TextureImporter importer)
+    {
+        if (importer == null || string.IsNullOrEmpty(importer.userData) || !importer.userData.Contains("\"colors\"")) return null;
+        try
+        {
+            var data = JsonUtility.FromJson<RampData>(importer.userData);
+            return IsValidRamp(data) ? data : null;
+        }
+        catch (System.ArgumentException) { return null; }
+    }
+
+    private static bool IsValidRamp(RampData d) =>
+        d != null && d.colors != null && d.times != null && d.colors.Length > 0 && d.colors.Length == d.times.Length;
 
     // =====================================================================
     // Atlas de ramps : une ligne par type de matiere (decor, tissu, metal...), et en option
@@ -2296,16 +2720,18 @@ public class ShaderToolsWindow : EditorWindow
     private void DrawRampAtlasSection()
     {
         EditorGUILayout.HelpBox(
-            "Une ligne par type de matiere (decor, tissu, metal...). Chaque material choisit sa ligne dans l'onglet " +
-            "Reglages. Les lignes de nuit servent quand le composant ToonDayNight de la scene passe vers la nuit.",
+            "Une ligne par type de matière (décor, tissu, métal...). Chaque material choisit sa ligne dans l'onglet 2 Régler (section Ombres). " +
+            "Les lignes de nuit servent quand la scène passe à la nuit (onglet 4 Jour / Nuit).",
             MessageType.None);
 
         if (atlasRows.Count == 0)
-            atlasRows.Add(DefaultAtlasRow("Decor"));
+            atlasRows.Add(DefaultAtlasRow("Décor"));
 
         atlasHasNight = EditorGUILayout.Toggle(new GUIContent("Lignes de nuit", "Ajoute une version nuit de chaque ligne"), atlasHasNight);
+        // Le mode choisi dans l'éditeur d'un dégradé (Fixed / Blend) vaut pour tout l'atlas, comme la case
+        rampHardEdges = SyncHardEdges(rampHardEdges, atlasRows.SelectMany(r => new[] { r.day, r.night }));
         EditorGUI.BeginChangeCheck();
-        rampHardEdges = EditorGUILayout.Toggle(new GUIContent("Bandes nettes", "Gradients en mode Fixed + filtrage Point"), rampHardEdges);
+        rampHardEdges = EditorGUILayout.Toggle(new GUIContent("Bandes nettes", "Transitions franches : dégradés en mode Fixed + filtrage Point"), rampHardEdges);
         if (EditorGUI.EndChangeCheck())
         {
             foreach (var row in atlasRows)
@@ -2345,24 +2771,31 @@ public class ShaderToolsWindow : EditorWindow
         atlasName = EditorGUILayout.TextField("Nom", atlasName);
         rampFolder = EditorGUILayout.TextField("Dossier de sortie", rampFolder);
 
-        string path = rampFolder + "/" + atlasName + ".png";
-        bool exists = AssetDatabase.LoadAssetAtPath<Texture2D>(path) != null;
+        string path = RampOutputPath(atlasName, out bool exists, out bool foreign);
         var toonMats = GetCompatibleMaterials().Where(m => m.shader.name == ShaderToon).ToList();
 
-        EditorGUILayout.BeginHorizontal();
-        if (GUILayout.Button(exists ? "Mettre a jour l'atlas" : "Generer l'atlas", GUILayout.Height(28)))
+        using (new EditorGUI.DisabledScope(path == null))
         {
-            var tex = SaveRampAtlas(atlasRows, atlasHasNight, path, rampWidth, rampHardEdges);
-            EditorGUIUtility.PingObject(tex);
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button(exists ? "Mettre à jour l'atlas" : "Générer l'atlas", GUILayout.Height(28)) && ConfirmOverwrite(path, foreign))
+            {
+                var tex = SaveRampAtlas(atlasRows, atlasHasNight, path, rampWidth, rampHardEdges);
+                EditorGUIUtility.PingObject(tex);
+                ShowRampReport(0);
+                GUIUtility.ExitGUI();
+            }
+            using (new EditorGUI.DisabledScope(toonMats.Count == 0))
+            {
+                if (GUILayout.Button("Générer et appliquer à la sélection (" + toonMats.Count + ")", GUILayout.Height(28)) && ConfirmOverwrite(path, foreign))
+                {
+                    var tex = SaveRampAtlas(atlasRows, atlasHasNight, path, rampWidth, rampHardEdges);
+                    AssignRamp(toonMats, tex, "Appliquer l'atlas " + atlasName);
+                    ShowRampReport(toonMats.Count);
+                    GUIUtility.ExitGUI();
+                }
+            }
+            EditorGUILayout.EndHorizontal();
         }
-        EditorGUI.BeginDisabledGroup(toonMats.Count == 0);
-        if (GUILayout.Button("Generer et appliquer a la selection (" + toonMats.Count + ")", GUILayout.Height(28)))
-        {
-            var tex = SaveRampAtlas(atlasRows, atlasHasNight, path, rampWidth, rampHardEdges);
-            AssignRamp(toonMats, tex, "Appliquer l'atlas " + atlasName);
-        }
-        EditorGUI.EndDisabledGroup();
-        EditorGUILayout.EndHorizontal();
     }
 
     private static RampData ToRampData(Gradient g, bool hardEdges)
@@ -2378,6 +2811,8 @@ public class ShaderToolsWindow : EditorWindow
     private static Texture2D SaveRampAtlas(List<RampAtlasRow> rows, bool hasNight, string assetPath, int width, bool hardEdges)
     {
         EnsureFolderExists(Path.GetDirectoryName(assetPath).Replace('\\', '/'));
+        // Lignes de l'atlas déjà là : les materials qui l'utilisent gardent leur ligne d'après son nom
+        var before = ReadAtlasData(AssetDatabase.LoadAssetAtPath<Texture2D>(assetPath));
 
         int dayRows = rows.Count;
         int totalRows = hasNight ? dayRows * 2 : dayRows;
@@ -2409,7 +2844,73 @@ public class ShaderToolsWindow : EditorWindow
             hasNight = hasNight,
             hardEdges = hardEdges
         };
-        return ImportRampTexture(assetPath, hardEdges, JsonUtility.ToJson(data));
+        var saved = ImportRampTexture(assetPath, hardEdges, JsonUtility.ToJson(data));
+        UpdateMaterialsUsing(saved, before);
+        return saved;
+    }
+
+    // Bilan du dernier enregistrement d'une ramp : materials qui l'utilisaient déjà, et ceux dont la ligne a disparu
+    private static int lastRampUsers;
+    private static readonly List<Material> lastRampLost = new List<Material>();
+
+    // Ramp ou atlas réenregistré : tous les materials du projet qui l'utilisent (même non sélectionnés) prennent la
+    // nouvelle disposition des lignes, et gardent leur ligne d'après son nom (une ligne ajoutée ou supprimée avant
+    // la leur ne leur fait pas changer de matière). Pas de Ctrl+Z : la texture, elle, reste la nouvelle.
+    private static void UpdateMaterialsUsing(Texture2D tex, RampAtlasData before)
+    {
+        lastRampLost.Clear();
+        var after = ReadAtlasData(tex);
+        string texPath = AssetDatabase.GetAssetPath(tex);
+        var users = AssetDatabase.FindAssets("t:Material", new[] { "Assets" }).Select(AssetDatabase.GUIDToAssetPath)
+            .Where(p => p.EndsWith(".mat") && AssetDatabase.GetDependencies(p, true).Contains(texPath))
+            .Select(AssetDatabase.LoadAssetAtPath<Material>)
+            .Where(m => m != null && m.HasProperty("_RampMap") && m.HasProperty("_RampRow") && m.GetTexture("_RampMap") == tex)
+            .ToList();
+        lastRampUsers = users.Count;
+        // Lignes d'avant relevées d'abord, puis les materials d'origine avant leurs variantes : une variante qui reprend
+        // la ligne de son original la retrouve déjà juste, sans réglage à elle (qui la détacherait de l'original)
+        var oldRows = users.ToDictionary(m => m, m => Mathf.RoundToInt(m.GetFloat("_RampRow")));
+        foreach (var mat in users.OrderBy(VariantDepth))
+        {
+            int row = RemapRampRow(oldRows[mat], before, after, out bool lost);
+            bool changed = SetIfDifferent(mat, "_RampRow", row);
+            changed |= ApplyRampLayout(mat, tex);
+            if (changed) EditorUtility.SetDirty(mat);
+            if (lost && (mat.parent == null || mat.IsPropertyOverriden("_RampRow"))) lastRampLost.Add(mat);
+        }
+    }
+
+    // Ligne d'un material après la mise à jour de son atlas : celle du même nom (elle a pu changer de place), sinon la
+    // même place si l'atlas a autant de lignes (ligne renommée), sinon la première (ligne supprimée : lost)
+    private static int RemapRampRow(int row, RampAtlasData before, RampAtlasData after, out bool lost)
+    {
+        lost = false;
+        int count = after != null ? after.names.Length : 1;
+        if (before != null && after != null && row >= 0 && row < before.names.Length)
+        {
+            string name = before.names[row];
+            if (after.names.Count(n => n == name) == 1) return System.Array.IndexOf(after.names, name);
+            if (after.names.Length == before.names.Length) return row;
+            lost = true;
+            return 0;
+        }
+        if (row >= 0 && row < count) return row;
+        lost = true;
+        return 0;
+    }
+
+    private static int VariantDepth(Material mat)
+    {
+        int depth = 0;
+        for (var parent = mat.parent; parent != null; parent = parent.parent) depth++;
+        return depth;
+    }
+
+    private static bool SetIfDifferent(Material mat, string property, float value)
+    {
+        if (mat.GetFloat(property) == value) return false;
+        mat.SetFloat(property, value);
+        return true;
     }
 
     // Point d'entree scriptable : atlas a partir de lignes (nom + couleurs/positions de jour et de nuit)
@@ -2441,24 +2942,52 @@ public class ShaderToolsWindow : EditorWindow
         var importer = AssetImporter.GetAtPath(AssetDatabase.GetAssetPath(texture)) as TextureImporter;
         if (importer != null && !string.IsNullOrEmpty(importer.userData) && importer.userData.Contains("\"names\""))
         {
-            data = JsonUtility.FromJson<RampAtlasData>(importer.userData);
-            if (data.names == null || data.names.Length == 0) data = null;
+            try { data = JsonUtility.FromJson<RampAtlasData>(importer.userData); }
+            catch (System.ArgumentException) { data = null; }
+            // Infos incomplètes (fichier retouché à la main) : lu comme une texture ordinaire
+            if (data != null && (data.names == null || data.names.Length == 0 || data.day == null || data.day.Length != data.names.Length
+                || !data.day.All(IsValidRamp) || (data.hasNight && (data.night == null || data.night.Length != data.names.Length || !data.night.All(IsValidRamp)))))
+                data = null;
         }
         atlasDataCache[texture] = data;
         return data;
     }
 
-    // Regle les infos de disposition lues par le shader selon la ramp assignee (simple ou atlas)
-    private static void ApplyRampLayout(Material mat, Texture ramp)
+    // Regle les infos de disposition lues par le shader selon la ramp assignee (simple ou atlas). Seules les valeurs
+    // fausses sont ecrites : sur une variante, une valeur ecrite devient la sienne et ne suit plus son original.
+    // Renvoie true si quelque chose a change.
+    private static bool ApplyRampLayout(Material mat, Texture ramp)
     {
-        if (!mat.HasProperty("_RampRows")) return;
+        if (!mat.HasProperty("_RampRows")) return false;
         var atlas = ReadAtlasData(ramp);
         int dayRows = atlas != null ? atlas.names.Length : 1;
         bool night = atlas != null && atlas.hasNight;
-        mat.SetFloat("_RampRows", night ? dayRows * 2 : dayRows);
-        mat.SetFloat("_RampNightOffset", night ? dayRows : 0);
-        if (mat.GetFloat("_RampRow") > dayRows - 1)
-            mat.SetFloat("_RampRow", 0);
+        bool changed = SetIfDifferent(mat, "_RampRows", night ? dayRows * 2 : dayRows);
+        changed |= SetIfDifferent(mat, "_RampNightOffset", night ? dayRows : 0);
+        // Ligne tapee a la main (Inspector) : entiere et dans l'atlas, sinon le shader lirait entre deux lignes
+        int row = Mathf.RoundToInt(mat.GetFloat("_RampRow"));
+        changed |= SetIfDifferent(mat, "_RampRow", row >= 0 && row < dayRows ? row : 0);
+        return changed;
+    }
+
+    // Ramp ou atlas pose sans passer par l'outil (Inspector du material) : la disposition des lignes est remise
+    // d'accord avec la texture, sinon un atlas serait lu entre deux lignes. Sans Ctrl+Z a part : elle se deduit
+    // toujours de la texture.
+    [InitializeOnLoadMethod]
+    private static void WatchRampMaterials() => ObjectChangeEvents.changesPublished += OnMaterialsChanged;
+
+    private static void OnMaterialsChanged(ref ObjectChangeEventStream stream)
+    {
+        for (int i = 0; i < stream.length; i++)
+        {
+            if (stream.GetEventType(i) != ObjectChangeKind.ChangeAssetObjectProperties) continue;
+            stream.GetChangeAssetObjectPropertiesEvent(i, out var data);
+            string path = AssetDatabase.GUIDToAssetPath(data.guid);
+            if (!path.EndsWith(".mat")) continue;
+            var mat = AssetDatabase.LoadAssetAtPath<Material>(path);
+            if (mat != null && mat.shader != null && mat.shader.name == ShaderToon && ApplyRampLayout(mat, mat.GetTexture("_RampMap")))
+                EditorUtility.SetDirty(mat);
+        }
     }
 
     // Point d'entree scriptable : choisit la ligne d'atlas de ces materials
@@ -2486,6 +3015,8 @@ public class ShaderToolsWindow : EditorWindow
     private static Texture2D SaveRampTexture(Gradient gradient, string assetPath, int width, bool hardEdges)
     {
         EnsureFolderExists(Path.GetDirectoryName(assetPath).Replace('\\', '/'));
+        // Fichier déjà là (peut-être un atlas remplacé par une ramp simple) : voir UpdateMaterialsUsing
+        var before = ReadAtlasData(AssetDatabase.LoadAssetAtPath<Texture2D>(assetPath));
 
         // 4 pixels de haut : le shader lit la ligne du milieu, ca evite tout melange avec les bords
         const int height = 4;
@@ -2502,7 +3033,9 @@ public class ShaderToolsWindow : EditorWindow
         File.WriteAllBytes(assetPath, tex.EncodeToPNG());
         DestroyImmediate(tex);
 
-        return ImportRampTexture(assetPath, hardEdges, JsonUtility.ToJson(ToRampData(gradient, hardEdges)));
+        var saved = ImportRampTexture(assetPath, hardEdges, JsonUtility.ToJson(ToRampData(gradient, hardEdges)));
+        UpdateMaterialsUsing(saved, before);
+        return saved;
     }
 
     // Reglages d'import communs aux ramps et aux atlas + degrade(s) memorise(s) dans le fichier

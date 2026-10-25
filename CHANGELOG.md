@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.8.0
+
+Relecture complète de l'outil, onglet par onglet :
+
+- **Préparer le projet** : la liste des dossiers se modifie avant de les créer (renommer, ajouter, retirer, choisir la règle d'import de chacun), puis « Appliquer ». Un dossier déjà créé est renommé avec son contenu, un dossier retiré est supprimé s'il est vide (gardé sinon), « Réinitialiser » remet la liste de départ. Noms impossibles (caractères interdits, noms réservés de Windows) et doublons signalés.
+- **Règles d'import** : normal maps et masques reconnus à la **fin** du nom (`_N`, `_Normal`, `_M`, `_Mask`, `_AO`, `_ORM`, `_RMA`...) : « Porte_Metal_Couleur » reste une image en couleurs. Un fichier de règles illisible (conflit Git mal résolu) est signalé, ne bloque plus l'import des textures et n'est jamais réécrit. Une règle retirée ne revient plus à « Appliquer », un dossier ne peut plus avoir deux règles.
+- **Convertir** : objets désactivés compris ; deux originaux du même nom (`Wood.mat` dans deux packs) reçoivent chacun leur material converti (`_2`, `_3`) au lieu de s'écraser ; les réglages d'un material converti ne se perdent plus à sa création, et Ctrl+Z ne laisse plus de material cassé ; « Deux faces » et l'émissif (URP ou glTF) sont repris de l'original ; materials sans éclairage (Unlit) laissés de côté ; conversion bloquée en mode Play ; avertissement si la scène n'a jamais été enregistrée.
+- **Régler** : une sélection aux valeurs différentes affiche « — » comme l'Inspector (au lieu de la valeur du premier material) ; avertissement quand le liseré Depth ou la silhouette claire du contour n'ont pas la texture de profondeur ; « Deux faces » sous les styles de base ; un œil « sans contour » sélectionné avec son material d'origine ne se détache plus de lui.
+- **ToonAdvanced** : la « Lumière ambiante » marche enfin sur les objets **précalculés** (lightmaps). Unity ne leur donne pas l'ambiance par le canal que lisait le shader : elle restait à zéro, de jour comme de nuit (nouveau `ToonShaderGlobals.cs`, rien à poser). Ces objets s'éclaircissent donc légèrement dans l'ombre.
+- **Atmosphère** : une pièce sélectionnée change d'ambiance au lieu d'en recevoir une deuxième par-dessus ; réglages partagés détectés (pièce dupliquée avec Ctrl+D, scène copiée) avec « Séparer » ; « Luminosité » et « Couleurs » à 0 rendent la main au post-process de la scène au lieu de l'écraser ; une ambiance de scène désactivée se rallume au clic ; seules les ambiances de la scène active sont touchées ; nouveau bouton « Ranger les réglages d'ambiance inutilisés… » (corbeille, après confirmation) ; une ambiance posée sur un calque que la caméra ne lit pas (son Volume Mask) est signalée, avec « Corriger ». L'aide rappelle qu'une pièce est un déclencheur : dans les scripts de clic, utiliser `QueryTriggerInteraction.Ignore`.
+- **Jour / Nuit** :
+  - en plein jour (ou en pleine nuit), le soleil, l'ambiance et les reflets réglés à la main (Light, fenêtre Lighting) deviennent les valeurs de jour (ou de nuit), au lieu d'être écrasés à la recompilation suivante (nouveau `ToonDayNightSync.cs`) ;
+  - retirer ou désactiver le jour / nuit remet toute la scène au jour (soleil, ambiance et reflets compris) ;
+  - deux jour / nuit chargés ensemble (changement de scène) : le plus récent garde la main, une scène de nuit ne s'affiche plus avec les ombres de jour ;
+  - à l'ajout, la nuit est tirée du jour de la scène : une scène déjà sombre ne s'éclaircit plus la nuit ;
+  - jour / nuit désactivé : « Réactiver » au lieu d'en ajouter un deuxième ; plusieurs allumés : avertissement ;
+  - nouveau bloc « Ce qui suit la nuit » : soleil absent ou précalculé (Baked), ciel qui n'est pas un Custom/ToonSky, source d'ambiance changée.
+- **Ramps** :
+  - réenregistrer une ramp ou un atlas met à jour **tous** les materials du projet qui l'utilisent (avant : seulement la sélection, les autres lisaient la mauvaise ligne). Chacun garde sa ligne d'après son nom ; ceux dont la ligne a été supprimée passent sur la première, avec la liste ; les variantes suivent leur original sans s'en détacher ;
+  - un atlas posé dans l'Inspector du material (sans l'outil) est remis d'accord automatiquement ;
+  - « Bandes nettes » et le mode du dégradé (Fixed / Blend) restent d'accord ;
+  - une texture du même nom qui ne vient pas du générateur n'est plus écrasée sans confirmation ; nom et dossier vérifiés ; une ramp aux infos abîmées ne fait plus d'erreur.
+- **Historique** : objets des scènes fermées regroupés par scène (une ligne avec « Ouvrir » et « Oublier ») au lieu de centaines de lignes « introuvable » ; Ctrl+Z après un retour, un « Oublier » ou une conversion remet aussi les lignes de l'historique ; un material d'origine supprimé n'est plus remis (l'objet serait resté sans material) ; objets convertis dans une scène pas encore enregistrée recherchés après son enregistrement.
+- **Vérifier la scène** : nouvelles vérifications « Ambiances que la caméra ne voit pas » et « Ombres effacées (ramp manquante) » (avec correction), « Plusieurs jour / nuit » et « Soleil précalculé avec le jour / nuit » ; « Petits objets qui projettent une ombre » et « Contour sur du décor » deviennent des conseils (de près, l'ombre d'un petit objet compte ; un style peut vouloir un contour sur le décor), les objets « Shadows Only » ne sont plus proposés ; l'analyse est refaite avant chaque « Corriger », et une scène rouverte demande une nouvelle analyse.
+
 ## 1.7.0
 
 - Nouvel onglet **Préparer le projet** : ce qu'il faut régler une fois dans un nouveau projet, puis dans chaque nouvelle scène, pour que les shaders s'affichent comme prévu. Chaque étape est cochée quand elle est déjà faite (rien n'est modifié sans clic), « Faire » pour une étape, « Tout préparer » pour toutes, Ctrl+Z annule ce qui touche à la scène.

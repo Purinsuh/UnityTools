@@ -276,6 +276,10 @@ Shader "Custom/ToonAdvanced"
             // Variable globale (Shader.SetGlobalFloat) : un seul reglage pour tous les materials.
             half _ToonNightBlend;
 
+            // Couleur moyenne de l'ambiance de la scene (globale, ecrite par ToonShaderGlobals) : les objets precalcules
+            // (lightmap) ne recoivent pas d'harmoniques spheriques, leur ambiante resterait a zero
+            half3 _ToonAmbientColor;
+
             // Multiplicateur de couleur : ramp (ombres teintees, plusieurs bandes possibles) ou 2 tons
             half3 ToonShade(half lightTerm)
             {
@@ -343,7 +347,11 @@ Shader "Custom/ToonAdvanced"
 
                 // Ambiante "plate" (bande L0 des harmoniques spheriques = couleur moyenne du ciel) :
                 // eclaircit les ombres sans recreer un degrade realiste qui casserait le look toon.
+            #if defined(LIGHTMAP_ON)
+                half3 flatAmbient = _ToonAmbientColor;
+            #else
                 half3 flatAmbient = half3(unity_SHAr.w, unity_SHAg.w, unity_SHAb.w);
+            #endif
                 color += albedo * flatAmbient * _AmbientStrength;
 
                 // ---- Reflet metal (MatCap) ----
