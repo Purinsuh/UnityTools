@@ -16,6 +16,7 @@ public class ShaderToolsWindow : EditorWindow
     private const string DefaultMaterialsFolder = "Assets/ShaderTools/Materials";
     private const string DefaultRampFolder = "Assets/ShaderTools/Ramps";
     private const string AtmosphereFolder = "Assets/ShaderTools/Atmospheres";
+    private const string SkyFolder = "Assets/ShaderTools/Skies";
     private const string HistoryAssetPath = "Assets/ShaderTools/Materials/MaterialConversionHistory.asset";
 
     [MenuItem("Tools/Outils Shaders/Editeur")]
@@ -171,12 +172,21 @@ public class ShaderToolsWindow : EditorWindow
 
     private void DrawDayNightTab()
     {
+        scroll = EditorGUILayout.BeginScrollView(scroll);
         TabHelp("Fait passer toute la scène du jour à la nuit : ombres des materials, ciel, soleil, lumière ambiante, reflets.\n" +
             "1. Clique sur « Ajouter le jour / nuit » (une fois par scène).\n" +
             "2. Utilise les boutons Jour / Crépuscule / Nuit, ou le curseur.\n" +
             "3. En plein jour (ou en pleine nuit), règle le soleil, l'ambiance et les reflets (fenêtre Lighting) comme d'habitude : " +
-            "ce sont les valeurs de jour (ou de nuit) qui changent. Les autres réglages sont sur le composant (bouton en bas).");
+            "ce sont les valeurs de jour (ou de nuit) qui changent. Les autres réglages sont sur le composant.\n" +
+            "4. Choisis le ciel en bas, dans « Ciel de la scène » : toon ou réaliste, il suit la nuit.");
+        DrawDayNightComponent();
+        // Le ciel se choisit aussi sans jour / nuit (ou avant d'en ajouter un)
+        ToonSkyTools.DrawSection(SkyFolder, HistoryAssetPath);
+        EditorGUILayout.EndScrollView();
+    }
 
+    private void DrawDayNightComponent()
+    {
         // Désactivés compris : un jour / nuit éteint ferait croire qu'il n'y en a pas, et on en ajouterait un deuxième
         var all = FindObjectsByType<ToonDayNight>(FindObjectsInactive.Include, FindObjectsSortMode.None);
         var enabled = all.Where(d => d.isActiveAndEnabled).ToList();
@@ -239,11 +249,11 @@ public class ShaderToolsWindow : EditorWindow
         else
             DayNightStatus(true, "Soleil « " + sun.name + " »");
         var sky = RenderSettings.skybox;
-        if (sky != null && sky.shader != null && sky.shader.name == "Custom/ToonSky")
+        if (ToonSkyTools.IsDayNightSky(sky))
             DayNightStatus(true, "Ciel « " + sky.name + " »");
         else
             DayNightStatus(false, "Ciel " + (sky != null ? "« " + sky.name + " »" : "absent") + " : reste de jour",
-                "Le ciel ne suit la nuit qu'avec un material Custom/ToonSky (fait à partir d'une cubemap), à mettre dans Lighting > Environment > Skybox Material.");
+                "Choisis un ciel toon ou réaliste dans « Ciel de la scène », plus bas : eux suivent la nuit.");
         if (dayNight.DrivesAmbient)
         {
             if (RenderSettings.ambientMode == AmbientMode.Flat)

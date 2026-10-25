@@ -22,6 +22,16 @@ public class MaterialConversionHistory : ScriptableObject
         public string sourceId;
     }
 
+    // Ciel d'origine de chaque scene dont l'outil a change le ciel (bouton « Remettre l'ancien ciel », meme un autre jour)
+    [System.Serializable]
+    public class SkyChange
+    {
+        public string sceneGuid;
+        public Material previousSky; // null : pas de ciel, ou material supprime depuis (voir previousName)
+        public string previousName;
+    }
+
     public List<Entry> entries = new List<Entry>();
     public List<Source> sources = new List<Source>();
+    public List<SkyChange> skies = new List<SkyChange>();
 }

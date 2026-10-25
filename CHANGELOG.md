@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.9.0
+
+- **Jour / Nuit** : nouveau bloc **« Ciel de la scène »** (visible même sans jour / nuit), pour choisir et régler le ciel sans passer par la fenêtre Lighting :
+  - **Ciel toon** : jour en **dégradé** (haut, horizon, sol, douceur de l'horizon) avec un **soleil net** qui suit la lumière principale, ou en image peinte ; la nuit, dégradé, étoiles et lune. Sans aucune image : utilisable tout de suite dans un projet neuf.
+  - **Ciel réaliste** : photo de jour (cubemap ou HDRI) et **photo de nuit** facultative, fondues par le curseur Nuit ; sans photo de nuit, celle du jour est assombrie. Une photo panoramique (`.hdr`, `.exr`) glissée dans le champ est convertie en cubemap à l'import, après confirmation.
+  - **Autre ciel** : n'importe quel material de ciel, posé tel quel (il ne change pas la nuit), et un bouton pour le ciel procédural d'Unity.
+  - **Remettre l'ancien ciel** : le ciel qu'avait la scène avant que l'outil le change, retenu dans l'historique de l'outil, donc même après avoir fermé le projet. Ctrl+Z marche aussi sur chaque changement de ciel.
+  - **Ciels enregistrés** : chaque ciel est un fichier dans `Assets/ShaderTools/Skies`. « Enregistrer sous » en fait une copie nommée, la liste les réapplique à une autre scène, « Exporter… » crée un seul `.unitypackage` (le ciel et les images qu'il utilise vraiment) à importer dans un autre projet. « Réparer » rebranche un ciel venu d'un projet où le shader n'est pas le même fichier (ciel rose), en gardant ses réglages.
+  - Mode Play : le ciel de la scène ne se change pas (ce serait perdu à la sortie), ses réglages oui.
+- **ToonSky** : nouveaux modes `_Day` (Image / Gradient) et `_Night` (Stylized / Image), couleurs du dégradé, soleil, lune et exposition de l'image de nuit. Les ciels existants s'affichent exactement comme avant.
+
 ## 1.8.0
 
 Relecture complète de l'outil, onglet par onglet :
