@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.10.0
+
+- **Nouveaux onglets** : la première rangée suit le travail sur le décor (« 1 Convertir », « 2 Décor », « 3 Atmosphère », « 4 Jour / Nuit »), la deuxième a « Personnages », « Historique », « Vérifier la scène » et « Préparer le projet ».
+  - **Personnages** : l'ancien onglet « 2 Régler », déplacé et renommé (style de base, ombres, liseré, reflets, lumières et émissif, contour par partie). La case « version décor » disparaît : le décor a son onglet.
+  - **Décor** (nouveau) : murs, sols, meubles et objets, sans contour.
+    - Styles de base en version décor : sans liseré, ombres portées adoucies (Doux 0,7, Contraste 0,3, Simple 0,5).
+    - **Matières** : « Appliquer l'atlas du décor » crée `RampAtlas_Decor.png` dans le dossier des ramps (`Assets/ShaderTools/Ramps` par défaut) : Mur / peinture, Bois, Pierre, Métal, Tissu, Plante, chacune avec sa couleur d'ombre de jour et de nuit. La matière de chaque material est devinée d'après son nom ou celui de sa texture, en anglais ou en français (wood, parquet, brick, tile, curtain, leaf...). Une liste material par material permet de corriger (survoler une ligne l'allume dans la vue Scene) ; aussi « Deviner d'après les noms », « Passer à l'atlas du décor » pour ceux qui ont un autre atlas, et « Retoucher ses couleurs ». Un material qui avait déjà l'atlas garde sa matière.
+    - **Ombres** : nouvelle « Douceur des ombres portées », choix « Ombres du soleil » (nettes, ou douces en qualité basse, moyenne ou haute) et bouton « Adoucir les ombres » (douceur 0,7 et qualité haute). Plus la qualité est haute, plus le bord est flou, mais URP décolle aussi un peu l'ombre de l'objet : au pied d'un meuble, environ 2 cm de lumière passent dessous en qualité basse, 4 à 5 cm en haute. Réglé sur le soleil de la scène (les lampes et les autres scènes gardent le leur) ; si les réglages URP utilisés coupent les ombres douces, ils les rallument (eux seuls, pas ceux des autres niveaux de qualité).
+    - Les personnages de la sélection (modèle animé, contour allumé ou parties du contour choisies) ne sont pas touchés, avec un lien vers « Personnages » ; un objet fixe qui a le contour par erreur : « C'est du décor : couper le contour ».
+  - L'onglet **Ramps** devient la section « Créer ou retoucher une ramp », en bas de Décor et de Personnages (même générateur ; « Générer et appliquer » vise les materials de l'onglet).
+- **Styles de base** : un material qui utilise un atlas de matières le garde, avec sa ligne (avant : remplacé par la ramp du style).
+- **ToonAdvanced** : nouveau réglage `_CastShadowSoftness` (« Douceur des ombres portées », 0 par défaut : les materials existants ne changent pas). À 0, l'ombre portée passe par le seuil ombre / lumière de l'objet (limite nette, toon) ; au-dessus, elle suit le flou des ombres d'URP. Une lecture de ramp de plus quand le réglage est utilisé.
+- Fenêtre découpée en trois fichiers : `ShaderToolsWindow.cs`, `ShaderToolsWindow.Decor.cs`, `ShaderToolsWindow.Personnages.cs`.
+
 ## 1.9.0
 
 - **Jour / Nuit** : nouveau bloc **« Ciel de la scène »** (visible même sans jour / nuit), pour choisir et régler le ciel sans passer par la fenêtre Lighting :

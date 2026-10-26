@@ -640,7 +640,7 @@ public static class ToonProjectSetup
             .Where(c => c.cameraType == CameraType.Game && InActiveScene(c)
                 && !(c.TryGetComponent<UniversalAdditionalCameraData>(out var d) && d.renderType == CameraRenderType.Overlay)).ToList();
 
-    private static Light Sun() =>
+    internal static Light Sun() =>
         RenderSettings.sun != null && InActiveScene(RenderSettings.sun) ? RenderSettings.sun
             : Object.FindObjectsByType<Light>(FindObjectsSortMode.None).FirstOrDefault(l => l.type == LightType.Directional && InActiveScene(l));
 

@@ -25,6 +25,8 @@ Shader "Custom/ToonAdvanced"
         _ShadowSmoothness ("Douceur du bord", Range(0.001,0.5)) = 0.05
         _ShadowSaturation ("Saturation des ombres", Range(0,1)) = 0
         _ReceiveShadowStrength ("Force des ombres portees", Range(0,1)) = 1
+        // 0 = limite nette comme celle de l'objet (toon), 1 = suit le flou des ombres d'URP (murs, sols du decor)
+        _CastShadowSoftness ("Douceur des ombres portees", Range(0,1)) = 0
         _AmbientStrength ("Lumiere ambiante", Range(0,1)) = 0.1
         // Visage : s'eclaire comme une forme ronde (normale calculee a l'import par ToonFaceNormals.cs, regle par l'outil)
         _FaceSphere ("Visage : eclairage en sphere", Range(0,1)) = 0
@@ -108,6 +110,7 @@ Shader "Custom/ToonAdvanced"
             half _ShadowSmoothness;
             half _ShadowSaturation;
             half _ReceiveShadowStrength;
+            half _CastShadowSoftness;
             half _AmbientStrength;
             half _FaceSphere;
             half4 _RimColor;
@@ -272,6 +275,19 @@ Shader "Custom/ToonAdvanced"
                 return smoothstep(_ShadowThreshold - _ShadowSmoothness, _ShadowThreshold + _ShadowSmoothness, lightTerm);
             }
 
+            // Ombre portee adoucie (_CastShadowSoftness > 0, pour le decor). Par defaut, l'ombre portee passe par le
+            // seuil ombre / lumiere de l'objet, qui en fait une limite nette. Ici, on fond plutot l'objet eclaire et
+            // l'objet dans l'ombre portee selon le flou des ombres d'URP (plus large en qualite High).
+            // Renvoie la part hors de l'ombre portee (1 = eclaire) ; halfLambert et shadowedTerm = coordonnees de
+            // ramp sans ombre portee et dans l'ombre portee.
+            half SoftCastShadow(half3 normalWS, Light light, out half halfLambert, out half shadowedTerm)
+            {
+                halfLambert = dot(normalWS, light.direction) * 0.5h + 0.5h;
+                shadowedTerm = halfLambert * (1.0h - _ReceiveShadowStrength);
+                half k = max(_CastShadowSoftness * 0.5h, 0.01h);
+                return smoothstep(0.5h - k, 0.5h + k, light.shadowAttenuation);
+            }
+
             // Jour/nuit de toute la scene (0 = jour, 1 = nuit), regle par le script ToonDayNight.
             // Variable globale (Shader.SetGlobalFloat) : un seul reglage pour tous les materials.
             half _ToonNightBlend;
@@ -305,7 +321,16 @@ Shader "Custom/ToonAdvanced"
 
             half3 AdditionalToonLight(half3 albedo, half3 normalWS, Light light)
             {
-                half lit = ToonLitMask(ToonLightTerm(normalWS, light));
+                half lit;
+                // Valeur du material, la meme pour tout l'objet : un seul des deux chemins est suivi
+                if (_CastShadowSoftness > 0.0h)
+                {
+                    half halfLambert, shadowedTerm;
+                    half castLit = SoftCastShadow(normalWS, light, halfLambert, shadowedTerm);
+                    lit = lerp(ToonLitMask(shadowedTerm), ToonLitMask(halfLambert), castLit);
+                }
+                else
+                    lit = ToonLitMask(ToonLightTerm(normalWS, light));
                 return albedo * light.color * (lit * light.distanceAttenuation * _AdditionalLightsStrength);
             }
 
@@ -335,10 +360,25 @@ Shader "Custom/ToonAdvanced"
                 // Coordonnee d'ombre calculee par pixel (et non par sommet) : correcte meme avec les cascades.
                 // URP melange ici l'ombre temps reel (proche) et l'ombre precalculee (au-dela de la distance d'ombre).
                 Light mainLight = GetMainLight(TransformWorldToShadowCoord(IN.positionWS), IN.positionWS, shadowMask);
-                half mainTerm = ToonLightTerm(normalWS, mainLight);
-                half mainLit = ToonLitMask(mainTerm);
+                half mainTerm, mainLit;
+                half3 mainShade;
+                if (_CastShadowSoftness > 0.0h)
+                {
+                    // Une lecture de ramp de plus : l'objet sans ombre portee et dans l'ombre portee, fondus
+                    half halfLambert, shadowedTerm;
+                    half castLit = SoftCastShadow(normalWS, mainLight, halfLambert, shadowedTerm);
+                    mainShade = lerp(ToonShade(shadowedTerm), ToonShade(halfLambert), castLit);
+                    mainLit = lerp(ToonLitMask(shadowedTerm), ToonLitMask(halfLambert), castLit);
+                    mainTerm = lerp(shadowedTerm, halfLambert, castLit);
+                }
+                else
+                {
+                    mainTerm = ToonLightTerm(normalWS, mainLight);
+                    mainLit = ToonLitMask(mainTerm);
+                    mainShade = ToonShade(mainTerm);
+                }
 
-                half3 color = albedo * ToonShade(mainTerm) * mainLight.color;
+                half3 color = albedo * mainShade * mainLight.color;
 
                 // Multiplier par une teinte d'ombre ternit les couleurs : on resature la zone a l'ombre
                 // (les ombres Genshin / ZZZ restent colorees, pas grisatres)

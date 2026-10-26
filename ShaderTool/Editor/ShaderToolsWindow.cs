@@ -5,7 +5,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 
-public class ShaderToolsWindow : EditorWindow
+// Fenêtre de l'outil, en trois fichiers : celui-ci (onglets, conversion, historique, ramps, réglages communs),
+// ShaderToolsWindow.Decor.cs (onglet Décor) et ShaderToolsWindow.Personnages.cs (onglet Personnages, contour)
+public partial class ShaderToolsWindow : EditorWindow
 {
     private const string ShaderFlat = "Custom/MangaDotsOutline";
     private const string ShaderTextured = "Custom/MangaDotsOutlineTextured";
@@ -102,6 +104,7 @@ public class ShaderToolsWindow : EditorWindow
     {
         selectedRenderersCache = null;
         selectedMaterialsCache = null;
+        skinnedMaterialsCache = null;
     }
 
     private void OnGUI()
@@ -130,17 +133,18 @@ public class ShaderToolsWindow : EditorWindow
 
         // En-tete : l'ordre de travail conseille, et l'aide qu'on peut masquer une fois l'outil connu
         EditorGUILayout.BeginHorizontal();
-        EditorGUILayout.LabelField("Ordre conseillé : 1 Convertir → 2 Régler → 3 Atmosphère → 4 Jour / Nuit", EditorStyles.miniLabel);
+        EditorGUILayout.LabelField("Ordre conseillé : 1 Convertir → 2 Décor → 3 Atmosphère → 4 Jour / Nuit", EditorStyles.miniLabel);
         bool help = GUILayout.Toggle(ShowHelp, new GUIContent("Aide", "Afficher les explications en haut de chaque onglet"), EditorStyles.miniButton, GUILayout.Width(45));
         if (help != ShowHelp) EditorPrefs.SetBool(HelpPrefKey, help);
         EditorGUILayout.EndHorizontal();
 
-        // Deux rangees : les 4 etapes du travail, puis les outils complementaires
-        tab = GUILayout.SelectionGrid(tab, new[] { "1 Convertir", "2 Régler", "3 Atmosphère", "4 Jour / Nuit", "Ramps", "Historique", "Vérifier la scène", "Préparer le projet" }, 4, GUILayout.Height(46));
+        // Deux rangees : les 4 etapes du travail (le decor d'abord : c'est l'essentiel de la scene), puis les personnages
+        // et les outils complementaires
+        tab = GUILayout.SelectionGrid(tab, new[] { "1 Convertir", "2 Décor", "3 Atmosphère", "4 Jour / Nuit", "Personnages", "Historique", "Vérifier la scène", "Préparer le projet" }, 4, GUILayout.Height(46));
         EditorGUILayout.Space();
 
         if (tab == TabConvert) DrawConversionTab();
-        else if (tab == TabSettings) DrawSettingsTab();
+        else if (tab == TabDecor) DrawDecorTab();
         else if (tab == TabAtmosphere)
         {
             scroll = EditorGUILayout.BeginScrollView(scroll);
@@ -148,13 +152,7 @@ public class ShaderToolsWindow : EditorWindow
             EditorGUILayout.EndScrollView();
         }
         else if (tab == TabDayNight) DrawDayNightTab();
-        else if (tab == TabRamp)
-        {
-            // Un atlas avec beaucoup de lignes depasse la hauteur de la fenetre
-            scroll = EditorGUILayout.BeginScrollView(scroll);
-            DrawRampTab();
-            EditorGUILayout.EndScrollView();
-        }
+        else if (tab == TabCharacters) DrawCharactersTab();
         else if (tab == TabHistory) DrawHistoryTab();
         else if (tab == TabAudit) ToonSceneAudit.DrawTab(ShowHelp);
         else ToonProjectSetup.DrawTab(AtmosphereFolder, ShowHelp);
@@ -164,7 +162,7 @@ public class ShaderToolsWindow : EditorWindow
     }
 
     // Onglets dans l'ordre de travail
-    private const int TabConvert = 0, TabSettings = 1, TabAtmosphere = 2, TabDayNight = 3, TabRamp = 4, TabHistory = 5, TabAudit = 6, TabProject = 7;
+    private const int TabConvert = 0, TabDecor = 1, TabAtmosphere = 2, TabDayNight = 3, TabCharacters = 4, TabHistory = 5, TabAudit = 6, TabProject = 7;
 
     // =====================================================================
     // Onglet 4 : jour / nuit de la scene active (composant ToonDayNight)
@@ -342,7 +340,7 @@ public class ShaderToolsWindow : EditorWindow
     }
 
     // =====================================================================
-    // Onglet 1 : reglages rapides (pois / outline / degrade) sur la selection
+    // Onglets Décor et Personnages : materials de la sélection, et réglages communs aux deux
     // =====================================================================
 
     // Mis en cache : la fenetre se redessine a chaque mouvement de souris, et parcourir les enfants
@@ -409,46 +407,181 @@ public class ShaderToolsWindow : EditorWindow
                 " Active-la dans l'onglet « Préparer le projet ».", MessageType.Warning);
     }
 
-    private void DrawSettingsTab()
+    // Rien de réglable dans la sélection : l'explication, et le chemin vers la conversion
+    private void DrawNoCompatibleMaterials()
     {
-        var mats = GetCompatibleMaterials();
+        EditorGUILayout.HelpBox(
+            "Aucun objet sélectionné n'utilise un shader de l'outil.\n" +
+            "Sélectionne des objets dans la scène, ou convertis d'abord leurs materials (onglet 1).",
+            MessageType.Warning);
+        if (GUILayout.Button("Aller à « 1 Convertir »", GUILayout.Height(26)))
+            tab = TabConvert;
+    }
 
-        TabHelp("Règle l'apparence des objets sélectionnés.\n" +
-            "1. Sélectionne un ou plusieurs objets dans la scène ou la Hierarchy (un mur, un meuble, un personnage...).\n" +
-            "2. Choisis un style de base.\n" +
-            "3. Déplie une section pour affiner. Ctrl+Z annule.");
-
-        if (mats.Count == 0)
-        {
-            EditorGUILayout.HelpBox(
-                "Aucun objet sélectionné n'utilise un shader de l'outil.\n" +
-                "Sélectionne des objets dans la scène, ou convertis d'abord leurs materials (onglet 1).",
-                MessageType.Warning);
-            if (GUILayout.Button("Aller à « 1 Convertir »", GUILayout.Height(26)))
-                tab = TabConvert;
-            return;
-        }
-
+    private static void DrawSelectedMaterialNames(List<Material> mats)
+    {
         // Sur une grosse selection, lister tous les noms repousserait les reglages hors de la fenetre
         const int maxNames = 12;
         string names = string.Join(", ", mats.Take(maxNames).Select(m => m.name));
         if (mats.Count > maxNames) names += " (+" + (mats.Count - maxNames) + " autres)";
-        EditorGUILayout.HelpBox(
-            mats.Count + " material(s) compatible(s) detecte(s) dans la selection :\n" + names,
-            MessageType.None);
+        EditorGUILayout.HelpBox(mats.Count + " material(s) réglable(s) dans la sélection :\n" + names, MessageType.None);
         EditorGUILayout.Space();
+    }
 
-        scroll = EditorGUILayout.BeginScrollView(scroll);
+    // Le point de départ : un style complet en un clic, les sections en dessous servent à affiner
+    private void DrawStyleButtons(List<Material> mats, bool decor)
+    {
+        using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
+        {
+            EditorGUILayout.LabelField(new GUIContent("Style de base (remplace les réglages ci-dessous)",
+                "Un material qui utilise un atlas de matières le garde, avec sa ligne."), EditorStyles.boldLabel);
+            EditorGUILayout.BeginHorizontal();
+            foreach (var preset in ToonPresets)
+            {
+                if (GUILayout.Button(new GUIContent(preset.label, preset.tooltip + (decor ? DecorPresetNote : "")), GUILayout.Height(26)))
+                    ApplyToonPreset(mats, preset, rampFolder, decor);
+            }
+            EditorGUILayout.EndHorizontal();
+        }
+    }
 
-        var toonMats = mats.Where(m => m.shader.name == ShaderToon).ToList();
-        if (toonMats.Count > 0)
-            DrawToonSettings(toonMats);
+    private const string DecorPresetNote = "\n\nVersion décor : sans liseré (sur les grandes surfaces il ne se voit presque pas, " +
+        "et c'est là que se trouvent la plupart des pixels de l'écran), ombres portées adoucies.";
 
-        var mangaMats = mats.Where(m => m.shader.name != ShaderToon).ToList();
-        if (mangaMats.Count > 0)
-            DrawMangaDotsSettings(mangaMats);
+    // Surfaces fines vues des deux cotes (rideau, feuille, tissu, meche) : sinon elles disparaissent vues de dos
+    private void DrawTwoSided(List<Material> mats, Material reference, string label, string tooltip)
+    {
+        if (!reference.HasProperty("_Cull")) return;
+        bool twoSided = reference.GetFloat("_Cull") < 0.5f;
+        EditorGUI.showMixedValue = Mixed(mats, "_Cull", m => m.GetFloat("_Cull") < 0.5f);
+        EditorGUI.BeginChangeCheck();
+        twoSided = EditorGUILayout.ToggleLeft(new GUIContent(label, tooltip), twoSided);
+        EditorGUI.showMixedValue = false;
+        if (EditorGUI.EndChangeCheck())
+            SetFloatWithKeywords(mats, "_Cull", twoSided ? 0f : 2f, "Deux faces");
+    }
 
-        EditorGUILayout.EndScrollView();
+    // Ramp (et sa ligne si c'est un atlas) ou ombres en 2 tons
+    private void DrawRampChoice(List<Material> mats, Material reference)
+    {
+        DrawToggle(mats, reference, "_UseRamp", "Utiliser une Ramp");
+        if (reference.GetFloat("_UseRamp") < 0.5f)
+        {
+            DrawColor(mats, reference, "_ShadowColor", "Teinte d'ombre");
+            return;
+        }
+        DrawRampTextureField(mats, reference);
+        var atlas = ReadAtlasData(reference.GetTexture("_RampMap"));
+        if (atlas == null) return;
+        int current = Mathf.Clamp(Mathf.RoundToInt(reference.GetFloat("_RampRow")), 0, atlas.names.Length - 1);
+        EditorGUI.showMixedValue = Mixed(mats, "_RampRow", m => Mathf.RoundToInt(m.GetFloat("_RampRow")));
+        EditorGUI.BeginChangeCheck();
+        int row = EditorGUILayout.Popup(new GUIContent("Ligne de l'atlas", atlas.hasNight ? "Version jour/nuit incluse" : "Pas de version nuit"), current, atlas.names);
+        EditorGUI.showMixedValue = false;
+        if (EditorGUI.EndChangeCheck())
+        {
+            SetRampRow(mats, row);
+            SceneView.RepaintAll();
+        }
+    }
+
+    private void DrawShadowSliders(List<Material> mats, Material reference)
+    {
+        DrawFloatSlider(mats, reference, "_ShadowSaturation", "Saturation des ombres", 0f, 1f);
+        DrawFloatSlider(mats, reference, "_ShadowThreshold", "Seuil ombre / lumiere", 0f, 1f);
+        DrawFloatSlider(mats, reference, "_ShadowSmoothness", "Douceur du bord", 0.001f, 0.5f);
+        DrawFloatSlider(mats, reference, "_ReceiveShadowStrength", "Force des ombres portees", 0f, 1f);
+        DrawFloatSlider(mats, reference, "_AmbientStrength", "Lumiere ambiante", 0f, 1f);
+    }
+
+    // "key" : chaque onglet garde ses propres sections dépliées
+    private void DrawRimSection(string key, List<Material> mats, Material reference, string summary)
+    {
+        if (!Section(key, "Bord lumineux (liseré)", summary)) return;
+        DrawPopup(mats, reference, "_Rim", "Mode", new[] { "Off", "Fresnel", "Depth" });
+        if (reference.GetFloat("_Rim") < 0.5f) return;
+        if (reference.HasProperty("_RimBlend"))
+        {
+            int blend = Mathf.RoundToInt(reference.GetFloat("_RimBlend"));
+            EditorGUI.BeginChangeCheck();
+            blend = EditorGUILayout.Popup(new GUIContent("Melange",
+                "Lumiere : le lisere eclaircit le bord (un noir n'a aucun effet).\nEncre : le lisere remplace la couleur, pour un contour sombre."),
+                blend, new[] { "Lumiere (eclaircit)", "Encre (contour)" });
+            if (EditorGUI.EndChangeCheck())
+            {
+                foreach (var mat in mats)
+                {
+                    Undo.RecordObject(mat, "Melange du lisere");
+                    mat.SetFloat("_RimBlend", blend);
+                    // Passage en Encre : contour noir tout autour (le reglage "cote eclaire" le couperait d'un cote)
+                    if (blend == 1)
+                    {
+                        mat.SetColor("_RimColor", Color.black);
+                        mat.SetFloat("_RimLightAlign", 0f);
+                        mat.SetFloat("_RimAlbedoTint", 0f);
+                    }
+                    EditorUtility.SetDirty(mat);
+                }
+                SceneView.RepaintAll();
+            }
+        }
+        DrawColor(mats, reference, "_RimColor", "Couleur", true);
+        DrawFloatSlider(mats, reference, "_RimWidth", "Largeur", 0f, 1f);
+        DrawFloatSlider(mats, reference, "_RimSoftness", "Douceur", 0.001f, 0.5f);
+        DrawFloatSlider(mats, reference, "_RimLightAlign", "Cote eclaire uniquement", 0f, 1f);
+        DrawFloatSlider(mats, reference, "_RimAlbedoTint", "Teinte par la couleur de base", 0f, 1f);
+        if (reference.GetFloat("_Rim") > 1.5f)
+        {
+            DrawFloatSlider(mats, reference, "_RimDepthThreshold", "Ecart de profondeur min", 0.01f, 2f);
+            DrawDepthWarning("le liseré « Depth » s'allume alors sur tout l'objet.");
+        }
+    }
+
+    private void DrawReflectionsSection(string key, List<Material> mats, Material reference)
+    {
+        if (!Section(key, "Reflets (brillance, métal)", "Petit reflet net de la lumière, et reflet métallique (or, acier...).")) return;
+        EditorGUILayout.LabelField("Reflet net", EditorStyles.miniBoldLabel);
+        DrawToggle(mats, reference, "_Specular", "Activer");
+        if (reference.GetFloat("_Specular") > 0.5f)
+        {
+            DrawColor(mats, reference, "_SpecularColor", "Couleur", true);
+            DrawFloatSlider(mats, reference, "_SpecularSize", "Taille", 0f, 0.5f);
+            DrawFloatSlider(mats, reference, "_SpecularSoftness", "Douceur", 0.001f, 0.2f);
+        }
+
+        EditorGUILayout.LabelField("Reflet métal (MatCap)", EditorStyles.miniBoldLabel);
+        DrawToggle(mats, reference, "_UseMatCap", "Activer");
+        if (reference.HasProperty("_UseMatCap") && reference.GetFloat("_UseMatCap") > 0.5f)
+        {
+            DrawTexture(mats, reference, "_MatCapMap", "MatCap");
+            if (GUILayout.Button("Utiliser la MatCap metal par defaut"))
+            {
+                var matcap = GetOrCreateDefaultMatCap(rampFolder + "/" + DefaultMatCapName + ".png");
+                foreach (var mat in mats)
+                {
+                    Undo.RecordObject(mat, "MatCap par defaut");
+                    mat.SetTexture("_MatCapMap", matcap);
+                    EditorUtility.SetDirty(mat);
+                }
+                SceneView.RepaintAll();
+            }
+            DrawFloatSlider(mats, reference, "_MatCapStrength", "Force", 0f, 1f);
+            DrawFloatSlider(mats, reference, "_MatCapAdditive", "Mode (0 metal - 1 brillance)", 0f, 1f);
+            DrawTexture(mats, reference, "_MatCapMask", "Masque (blanc = metal)");
+        }
+    }
+
+    private void DrawLightsSection(string key, List<Material> mats, Material reference)
+    {
+        if (!Section(key, "Lumières et émissif", "Effet des lampes de la scène, et objets qui brillent eux-mêmes (néons, écrans).")) return;
+        DrawFloatSlider(mats, reference, "_AdditionalLightsStrength", "Lampes de la scène (intensité)", 0f, 2f);
+        EditorGUILayout.LabelField("Émissif (néons, écrans, lampes)", EditorStyles.miniBoldLabel);
+        DrawToggle(mats, reference, "_UseEmission", "Activer");
+        if (reference.HasProperty("_UseEmission") && reference.GetFloat("_UseEmission") > 0.5f)
+        {
+            DrawColor(mats, reference, "_EmissionColor", "Couleur (HDR, au-dessus du seuil du bloom = brille)", true);
+            DrawTexture(mats, reference, "_EmissionMap", "Texture (noir = ne brille pas)");
+        }
     }
 
     private void DrawMangaDotsSettings(List<Material> mats)
@@ -492,164 +625,6 @@ public class ShaderToolsWindow : EditorWindow
         }
     }
 
-    private void DrawToonSettings(List<Material> mats)
-    {
-        Material reference = mats[0];
-        EditorGUILayout.LabelField("Toon Advanced (" + mats.Count + " material(s))", EditorStyles.largeLabel);
-
-        // Le point de départ : un style complet en un clic, les sections en dessous servent à affiner
-        using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
-        {
-            EditorGUILayout.LabelField("Style de base (remplace les réglages ci-dessous)", EditorStyles.boldLabel);
-            EditorGUILayout.BeginHorizontal();
-            foreach (var preset in ToonPresets)
-            {
-                if (GUILayout.Button(new GUIContent(preset.label, preset.tooltip), GUILayout.Height(26)))
-                    ApplyToonPreset(mats, preset, rampFolder, presetForDecor);
-            }
-            EditorGUILayout.EndHorizontal();
-            presetForDecor = EditorGUILayout.ToggleLeft(new GUIContent(
-                "Pour un décor (murs, sols, plafonds) : sans bord lumineux",
-                "Même look, mais le liseré est coupé. Sur les grandes surfaces il ne se voit presque pas " +
-                "et c'est là que se trouvent la plupart des pixels de l'écran : autant ne pas le calculer."), presetForDecor);
-        }
-
-        // Surfaces fines vues des deux cotes (rideau, feuille, tissu, meche) : sinon elles disparaissent vues de dos.
-        // Sur un personnage, couvre aussi les taches sombres du contour a l'interieur des vetements.
-        if (reference.HasProperty("_Cull"))
-        {
-            bool twoSided = reference.GetFloat("_Cull") < 0.5f;
-            EditorGUI.showMixedValue = Mixed(mats, "_Cull", m => m.GetFloat("_Cull") < 0.5f);
-            EditorGUI.BeginChangeCheck();
-            twoSided = EditorGUILayout.ToggleLeft(new GUIContent("Deux faces (rideaux, feuilles, tissus, mèches)",
-                "Pour les surfaces fines vues des deux côtés : sans ça, elles disparaissent vues de dos. " +
-                "Sur un personnage, cache aussi les taches sombres du contour à l'intérieur des vêtements."), twoSided);
-            EditorGUI.showMixedValue = false;
-            if (EditorGUI.EndChangeCheck())
-                SetFloatWithKeywords(mats, "_Cull", twoSided ? 0f : 2f, "Deux faces");
-        }
-
-        if (Section("Ombres", "Ombres", "Couleur des ombres, netteté de la limite ombre / lumière, ombres projetées."))
-        {
-            DrawToggle(mats, reference, "_UseRamp", "Utiliser une Ramp");
-            if (reference.GetFloat("_UseRamp") > 0.5f)
-            {
-                DrawRampTextureField(mats, reference);
-                var atlas = ReadAtlasData(reference.GetTexture("_RampMap"));
-                if (atlas != null)
-                {
-                    int current = Mathf.Clamp(Mathf.RoundToInt(reference.GetFloat("_RampRow")), 0, atlas.names.Length - 1);
-                    EditorGUI.BeginChangeCheck();
-                    int row = EditorGUILayout.Popup(new GUIContent("Ligne de l'atlas", atlas.hasNight ? "Version jour/nuit incluse" : "Pas de version nuit"), current, atlas.names);
-                    if (EditorGUI.EndChangeCheck())
-                    {
-                        SetRampRow(mats, row);
-                        SceneView.RepaintAll();
-                    }
-                }
-            }
-            else
-                DrawColor(mats, reference, "_ShadowColor", "Teinte d'ombre");
-            DrawFloatSlider(mats, reference, "_ShadowSaturation", "Saturation des ombres", 0f, 1f);
-            DrawFloatSlider(mats, reference, "_ShadowThreshold", "Seuil ombre / lumiere", 0f, 1f);
-            DrawFloatSlider(mats, reference, "_ShadowSmoothness", "Douceur du bord", 0.001f, 0.5f);
-            DrawFloatSlider(mats, reference, "_ReceiveShadowStrength", "Force des ombres portees", 0f, 1f);
-            DrawFloatSlider(mats, reference, "_AmbientStrength", "Lumiere ambiante", 0f, 1f);
-        }
-
-        if (Section("Rim", "Bord lumineux (liseré)", "Fine ligne claire (ou sombre en mode Encre) sur les bords des objets."))
-        {
-            DrawPopup(mats, reference, "_Rim", "Mode", new[] { "Off", "Fresnel", "Depth" });
-            if (reference.GetFloat("_Rim") > 0.5f)
-            {
-                if (reference.HasProperty("_RimBlend"))
-                {
-                    int blend = Mathf.RoundToInt(reference.GetFloat("_RimBlend"));
-                    EditorGUI.BeginChangeCheck();
-                    blend = EditorGUILayout.Popup(new GUIContent("Melange",
-                        "Lumiere : le lisere eclaircit le bord (un noir n'a aucun effet).\nEncre : le lisere remplace la couleur, pour un contour sombre."),
-                        blend, new[] { "Lumiere (eclaircit)", "Encre (contour)" });
-                    if (EditorGUI.EndChangeCheck())
-                    {
-                        foreach (var mat in mats)
-                        {
-                            Undo.RecordObject(mat, "Melange du lisere");
-                            mat.SetFloat("_RimBlend", blend);
-                            // Passage en Encre : contour noir tout autour (le reglage "cote eclaire" le couperait d'un cote)
-                            if (blend == 1)
-                            {
-                                mat.SetColor("_RimColor", Color.black);
-                                mat.SetFloat("_RimLightAlign", 0f);
-                                mat.SetFloat("_RimAlbedoTint", 0f);
-                            }
-                            EditorUtility.SetDirty(mat);
-                        }
-                        SceneView.RepaintAll();
-                    }
-                }
-                DrawColor(mats, reference, "_RimColor", "Couleur", true);
-                DrawFloatSlider(mats, reference, "_RimWidth", "Largeur", 0f, 1f);
-                DrawFloatSlider(mats, reference, "_RimSoftness", "Douceur", 0.001f, 0.5f);
-                DrawFloatSlider(mats, reference, "_RimLightAlign", "Cote eclaire uniquement", 0f, 1f);
-                DrawFloatSlider(mats, reference, "_RimAlbedoTint", "Teinte par la couleur de base", 0f, 1f);
-                if (reference.GetFloat("_Rim") > 1.5f)
-                {
-                    DrawFloatSlider(mats, reference, "_RimDepthThreshold", "Ecart de profondeur min", 0.01f, 2f);
-                    DrawDepthWarning("le liseré « Depth » s'allume alors sur tout l'objet.");
-                }
-            }
-        }
-
-        if (Section("Reflets", "Reflets (brillance, métal)", "Petit reflet net de la lumière, et reflet métallique (or, acier...)."))
-        {
-            EditorGUILayout.LabelField("Reflet net", EditorStyles.miniBoldLabel);
-            DrawToggle(mats, reference, "_Specular", "Activer");
-            if (reference.GetFloat("_Specular") > 0.5f)
-            {
-                DrawColor(mats, reference, "_SpecularColor", "Couleur", true);
-                DrawFloatSlider(mats, reference, "_SpecularSize", "Taille", 0f, 0.5f);
-                DrawFloatSlider(mats, reference, "_SpecularSoftness", "Douceur", 0.001f, 0.2f);
-            }
-
-            EditorGUILayout.LabelField("Reflet métal (MatCap)", EditorStyles.miniBoldLabel);
-            DrawToggle(mats, reference, "_UseMatCap", "Activer");
-            if (reference.HasProperty("_UseMatCap") && reference.GetFloat("_UseMatCap") > 0.5f)
-            {
-                DrawTexture(mats, reference, "_MatCapMap", "MatCap");
-                if (GUILayout.Button("Utiliser la MatCap metal par defaut"))
-                {
-                    var matcap = GetOrCreateDefaultMatCap(rampFolder + "/" + DefaultMatCapName + ".png");
-                    foreach (var mat in mats)
-                    {
-                        Undo.RecordObject(mat, "MatCap par defaut");
-                        mat.SetTexture("_MatCapMap", matcap);
-                        EditorUtility.SetDirty(mat);
-                    }
-                    SceneView.RepaintAll();
-                }
-                DrawFloatSlider(mats, reference, "_MatCapStrength", "Force", 0f, 1f);
-                DrawFloatSlider(mats, reference, "_MatCapAdditive", "Mode (0 metal - 1 brillance)", 0f, 1f);
-                DrawTexture(mats, reference, "_MatCapMask", "Masque (blanc = metal)");
-            }
-        }
-
-        if (Section("Lumiere", "Lumières et émissif", "Effet des lampes de la scène, et objets qui brillent eux-mêmes (néons, écrans)."))
-        {
-            DrawFloatSlider(mats, reference, "_AdditionalLightsStrength", "Lampes de la scène (intensité)", 0f, 2f);
-            EditorGUILayout.LabelField("Émissif (néons, écrans, lampes)", EditorStyles.miniBoldLabel);
-            DrawToggle(mats, reference, "_UseEmission", "Activer");
-            if (reference.HasProperty("_UseEmission") && reference.GetFloat("_UseEmission") > 0.5f)
-            {
-                DrawColor(mats, reference, "_EmissionColor", "Couleur (HDR, au-dessus du seuil du bloom = brille)", true);
-                DrawTexture(mats, reference, "_EmissionMap", "Texture (noir = ne brille pas)");
-            }
-        }
-
-        if (reference.HasProperty("_Outline") &&
-            Section("Contour", "Contour (personnages)", "Trait autour des personnages, avec une couleur par partie (cheveux, peau, vêtements). À laisser coupé sur le décor."))
-            DrawOutlineSettings(mats);
-    }
-
     // =====================================================================
     // Mise en page : aide repliable et sections a deplier (memorisees d'une session a l'autre)
     // =====================================================================
@@ -657,9 +632,11 @@ public class ShaderToolsWindow : EditorWindow
     private const string HelpPrefKey = "ShaderTools_ShowHelp";
     private static bool ShowHelp => EditorPrefs.GetBool(HelpPrefKey, true);
 
+    private const string SectionPrefPrefix = "ShaderTools_Section_";
+
     private static bool Section(string key, string title, string summary)
     {
-        string pref = "ShaderTools_Section_" + key;
+        string pref = SectionPrefPrefix + key;
         bool open = EditorPrefs.GetBool(pref, false);
         EditorGUILayout.Space(4);
         bool now = EditorGUILayout.BeginFoldoutHeaderGroup(open, new GUIContent(title, summary));
@@ -674,164 +651,9 @@ public class ShaderToolsWindow : EditorWindow
         if (ShowHelp) EditorGUILayout.HelpBox(text, MessageType.Info);
     }
 
-
     // =====================================================================
-    // Contour des personnages : une "partie" par material (cheveux, peau, vetements) avec sa couleur,
-    // masque peau pour les materials qui melangent peau et vetements, objets sans contour (yeux...).
-    // =====================================================================
-
-    private const string NoOutlineSuffix = "_SansContour";
-
-    private struct OutlineZone
-    {
-        public string label;
-        public Color color;
-        public float outerFade;
-    }
-
-    // Index = valeur de _OutlineZone (0 = personnalise : l'outil ne change rien)
-    private static readonly OutlineZone[] OutlineZones =
-    {
-        new OutlineZone { label = "Personnalise" },
-        new OutlineZone { label = "Cheveux", color = new Color(0.45f, 0.4f, 0.45f), outerFade = 0f },
-        new OutlineZone { label = "Peau", color = new Color(0.8f, 0.55f, 0.5f), outerFade = 0f },
-        // Gris bleu, et bord exterieur adouci : les vetements clairs ne sont pas cernes de sombre
-        new OutlineZone { label = "Vetements", color = new Color(0.42f, 0.47f, 0.62f), outerFade = 0.6f },
-        new OutlineZone { label = "Peau + vetements (masque)", color = new Color(0.42f, 0.47f, 0.62f), outerFade = 0.6f },
-        // Contour de peau, eclairage en sphere et pas d'ombres portees (ToonFaceNormals.cs)
-        new OutlineZone { label = "Visage", color = new Color(0.8f, 0.55f, 0.5f), outerFade = 0f },
-    };
-
-    private const int FaceZone = 5;
-    // Recul du contour du visage : le cache sur le rebord des paupieres (l'oeil est enfonce d'environ 1 cm)
-    // tout en le gardant sur le menton et les joues
-    private const float FaceZOffset = 0.02f;
-
-    private static bool IsNoOutlineVariant(Material mat) => mat.name.EndsWith(NoOutlineSuffix);
-
-    private static int GetOutlineZone(Material mat) =>
-        mat.HasProperty("_OutlineZone") ? Mathf.Clamp(Mathf.RoundToInt(mat.GetFloat("_OutlineZone")), 0, OutlineZones.Length - 1) : 0;
-
-    private void DrawOutlineSettings(List<Material> allMats)
-    {
-        if (!allMats[0].HasProperty("_Outline")) return;
-
-        // Les variantes "sans contour" (yeux...) ne suivent pas les reglages du personnage
-        var mats = allMats.Where(m => !IsNoOutlineVariant(m)).ToList();
-        if (mats.Count > 0)
-        {
-            Material reference = mats[0];
-            // Le drawer [ToonOutline] du shader active / coupe la passe Outline en meme temps que la valeur
-            DrawToggle(mats, reference, "_Outline", "Activer");
-            if (reference.GetFloat("_Outline") > 0.5f)
-            {
-                DrawOutlineZones(mats);
-                EditorGUILayout.LabelField("Tout le personnage", EditorStyles.miniBoldLabel);
-                DrawFloatSlider(mats, reference, "_OutlineTextureTint", "Teinte par la texture", 0f, 1f);
-                DrawFloatSlider(mats, reference, "_OutlineDistance", "Distance de reference (m)", 0.5f, 20f);
-                // Taches sombres a l'interieur des vetements vus de dos : case "Deux faces" en haut de l'onglet
-                if (mats.Any(m => m.HasProperty("_OutlineOuterFade") && m.GetFloat("_OutlineOuterFade") > 0f))
-                    DrawDepthWarning("la « silhouette extérieure plus claire » ne sait plus quels traits sont à l'extérieur.");
-                DrawOutlineNormalsButton();
-            }
-        }
-        DrawNoOutlineObjects();
-    }
-
-    // Une ligne par material pour choisir sa partie, puis les reglages de chaque partie
-    private void DrawOutlineZones(List<Material> mats)
-    {
-        EditorGUILayout.LabelField("Partie de chaque material (survoler une ligne l'allume dans la vue Scene)", EditorStyles.miniBoldLabel);
-        var labels = OutlineZones.Select(z => z.label).ToArray();
-        // Une ligne par material : vignette de sa texture, nom court (sans le debut commun a tous), et sa partie
-        var shortNames = GetShortNames(mats);
-        for (int i = 0; i < mats.Count; i++)
-        {
-            var mat = mats[i];
-            var baseMap = mat.HasProperty("_BaseMap") ? mat.GetTexture("_BaseMap") : null;
-            var row = EditorGUILayout.BeginHorizontal();
-            DrawMaterialThumbnail(GUILayoutUtility.GetRect(32, 32, GUILayout.Width(32), GUILayout.Height(32)), mat, baseMap);
-            EditorGUILayout.BeginVertical();
-            EditorGUILayout.LabelField(new GUIContent(shortNames[i], mat.name + (baseMap != null ? "\nTexture : " + baseMap.name : "")), EditorStyles.boldLabel);
-            int zone = GetOutlineZone(mat);
-            int previousZone = zone;
-            EditorGUI.BeginChangeCheck();
-            zone = EditorGUILayout.Popup(zone, labels);
-            if (EditorGUI.EndChangeCheck())
-            {
-                SetOutlineZone(mat, zone, mats);
-                if ((previousZone == FaceZone) != (zone == FaceZone))
-                    SetFaceMarks(CollectFaceParts(new[] { mat }, false, out _), zone == FaceZone);
-            }
-            EditorGUILayout.EndVertical();
-            EditorGUILayout.EndHorizontal();
-            TrackHover(row, mat);
-        }
-
-        // Peau : materials "Peau" + la partie peau (masque) des materials "Peau + vetements"
-        var mixed = mats.Where(m => GetOutlineZone(m) == 4).ToList();
-        var faces = mats.Where(m => GetOutlineZone(m) == FaceZone).ToList();
-        DrawZoneSettings("Cheveux", mats.Where(m => GetOutlineZone(m) == 1).ToList(), new List<Material>());
-        DrawZoneSettings("Visage", faces, new List<Material>(), true);
-        if (faces.Count > 0) DrawFaceStatus(faces);
-        DrawZoneSettings("Peau", mats.Where(m => GetOutlineZone(m) == 2).ToList(), mixed);
-        DrawZoneSettings("Vetements", mats.Where(m => GetOutlineZone(m) == 3 || GetOutlineZone(m) == 4).ToList(), new List<Material>());
-        DrawZoneSettings("Personnalise", mats.Where(m => GetOutlineZone(m) == 0).ToList(), new List<Material>());
-
-        // Materials peau + vetements : il leur faut un masque pour savoir ou est la peau
-        if (mixed.Count > 0)
-        {
-            DrawTexture(mixed, mixed[0], "_OutlineSkinMask", "Masque peau (blanc = peau)");
-            var missing = mixed.Where(m => m.GetTexture("_OutlineSkinMask") == null).ToList();
-            if (missing.Count > 0)
-                EditorGUILayout.HelpBox("Sans masque, la couleur et la largeur de la peau ne sont pas utilisees sur ces materials.", MessageType.Warning);
-            if (GUILayout.Button(new GUIContent(missing.Count > 0 ? "Creer le masque peau (detection automatique)" : "Recreer le masque peau",
-                "Cherche dans la texture les pixels de la couleur de la peau. Le masque (PNG) peut etre retouche dans un logiciel de dessin.")))
-            {
-                foreach (var mat in mixed)
-                {
-                    var mask = CreateSkinMask(mat.GetTexture("_BaseMap") as Texture2D, rampFolder);
-                    if (mask == null) continue;
-                    Undo.RecordObject(mat, "Masque peau");
-                    mat.SetTexture("_OutlineSkinMask", mask);
-                    EditorUtility.SetDirty(mat);
-                }
-                SceneView.RepaintAll();
-            }
-        }
-    }
-
-    // Reglages d'une partie, partages par tous ses materials. "skinOfMixed" : materials peau + vetements, dont seules
-    // la couleur et la largeur de la peau (masque) suivent cette partie ; le recul et la silhouette sont ceux des vetements.
-    private void DrawZoneSettings(string label, List<Material> main, List<Material> skinOfMixed, bool face = false)
-    {
-        if (main.Count == 0 && skinOfMixed.Count == 0) return;
-        // Survoler le bloc d'une partie allume tous ses materials dans la vue Scene
-        var block = EditorGUILayout.BeginVertical();
-        EditorGUILayout.LabelField(label, EditorStyles.miniBoldLabel);
-        EditorGUI.indentLevel++;
-        DrawZoneValue(main, "_OutlineColor", skinOfMixed, "_OutlineSkinColor", label, "Couleur", true, 0f, 0f);
-        DrawZoneValue(main, "_OutlineWidth", skinOfMixed, "_OutlineSkinWidth", label, "Largeur (pixels en 1080p)", false, 0f, 8f);
-        if (main.Count > 0)
-        {
-            DrawZoneValue(main, "_OutlineZOffset", null, null, label, "Recul (m)", false, 0f, 0.05f);
-            DrawZoneValue(main, "_OutlineOuterFade", null, null, label, "Silhouette exterieure plus claire", false, 0f, 1f);
-        }
-        // Visage : 1 = s'eclaire comme une forme ronde (une seule limite d'ombre), 0 = selon son relief
-        if (face && main[0].HasProperty("_FaceSphere"))
-        {
-            DrawZoneValue(main, "_FaceSphere", null, null, label, "Eclairage en sphere", false, 0f, 1f);
-            DrawZoneValue(main, "_ReceiveShadowStrength", null, null, label, "Ombres portees (meches, tete)", false, 0f, 1f);
-        }
-        EditorGUI.indentLevel--;
-        EditorGUILayout.EndVertical();
-        foreach (var mat in main.Concat(skinOfMixed))
-            TrackHover(block, mat);
-    }
-
-    // =====================================================================
-    // Liste des parties : noms courts, vignettes, et surbrillance dans la vue Scene des materials survoles
-    // (dessin d'editeur uniquement : rien n'est ajoute a la scene ni au jeu)
+    // Listes de materials (parties du contour, matières du décor) : noms courts, vignettes, et surbrillance dans la
+    // vue Scene des materials survoles (dessin d'editeur uniquement : rien n'est ajoute a la scene ni au jeu)
     // =====================================================================
 
     // Noms courts : le nom de la texture est souvent le plus parlant ("..._Hair_Diffuse"), sinon celui du material.
@@ -951,327 +773,6 @@ public class ShaderToolsWindow : EditorWindow
         }
     }
 
-    private void DrawZoneValue(List<Material> main, string mainProperty, List<Material> secondary, string secondaryProperty,
-        string zoneLabel, string label, bool isColor, float min, float max)
-    {
-        secondary = secondary ?? new List<Material>();
-        var first = main.Count > 0 ? main[0] : secondary[0];
-        string firstProperty = main.Count > 0 ? mainProperty : secondaryProperty;
-        // Valeurs differentes entre les materials de la partie : affiche "-" comme l'Inspector
-        bool mixedValues = main.Select(m => isColor ? (object)m.GetColor(mainProperty) : m.GetFloat(mainProperty))
-            .Concat(secondary.Select(m => isColor ? (object)m.GetColor(secondaryProperty) : m.GetFloat(secondaryProperty)))
-            .Distinct().Count() > 1;
-        EditorGUI.showMixedValue = mixedValues;
-        EditorGUI.BeginChangeCheck();
-        Color color = default;
-        float value = 0f;
-        if (isColor) color = EditorGUILayout.ColorField(label, first.GetColor(firstProperty));
-        else value = EditorGUILayout.Slider(label, first.GetFloat(firstProperty), min, max);
-        EditorGUI.showMixedValue = false;
-        if (!EditorGUI.EndChangeCheck()) return;
-
-        void Apply(Material mat, string property)
-        {
-            Undo.RecordObject(mat, label + " " + zoneLabel);
-            if (isColor) mat.SetColor(property, color);
-            else mat.SetFloat(property, value);
-            EditorUtility.SetDirty(mat);
-        }
-        foreach (var mat in main) Apply(mat, mainProperty);
-        foreach (var mat in secondary) Apply(mat, secondaryProperty);
-        SceneView.RepaintAll();
-    }
-
-    public static void SetOutlineZone(Material mat, int zone, List<Material> others)
-    {
-        Undo.RecordObject(mat, "Partie du contour");
-        int previousZone = GetOutlineZone(mat);
-        bool wasFace = previousZone == FaceZone;
-        mat.SetFloat("_OutlineZone", zone);
-        if (zone > 0)
-        {
-            // Reprend les reglages deja choisis pour cette partie sur un autre material, sinon ceux par defaut
-            // (la largeur et le recul restent alors ceux du material)
-            int sameZone = zone == 4 ? 3 : zone;
-            var sibling = others.FirstOrDefault(m => m != mat && (GetOutlineZone(m) == sameZone || (sameZone == 3 && GetOutlineZone(m) == 4)));
-            if (sibling != null)
-            {
-                mat.SetColor("_OutlineColor", sibling.GetColor("_OutlineColor"));
-                mat.SetFloat("_OutlineWidth", sibling.GetFloat("_OutlineWidth"));
-                mat.SetFloat("_OutlineZOffset", sibling.GetFloat("_OutlineZOffset"));
-                mat.SetFloat("_OutlineOuterFade", sibling.GetFloat("_OutlineOuterFade"));
-            }
-            else if (zone == FaceZone)
-            {
-                // Premier visage : meme trait que la peau (la sienne s'il etait deja "Peau"), mais recule pour ne
-                // pas souligner les paupieres
-                var skin = previousZone == 2 ? mat : others.FirstOrDefault(m => m != mat && GetOutlineZone(m) == 2);
-                mat.SetColor("_OutlineColor", skin != null ? skin.GetColor("_OutlineColor") : OutlineZones[zone].color);
-                if (skin != null) mat.SetFloat("_OutlineWidth", skin.GetFloat("_OutlineWidth"));
-                mat.SetFloat("_OutlineZOffset", Mathf.Max(skin != null ? skin.GetFloat("_OutlineZOffset") : 0f, FaceZOffset));
-                mat.SetFloat("_OutlineOuterFade", skin != null ? skin.GetFloat("_OutlineOuterFade") : OutlineZones[zone].outerFade);
-            }
-            else
-            {
-                mat.SetColor("_OutlineColor", OutlineZones[zone].color);
-                mat.SetFloat("_OutlineOuterFade", OutlineZones[zone].outerFade);
-            }
-            if (zone == 4)
-            {
-                var skin = others.FirstOrDefault(m => m != mat && GetOutlineZone(m) == 2);
-                mat.SetColor("_OutlineSkinColor", skin != null ? skin.GetColor("_OutlineColor") : OutlineZones[2].color);
-                mat.SetFloat("_OutlineSkinWidth", skin != null ? skin.GetFloat("_OutlineWidth") : mat.GetFloat("_OutlineWidth"));
-            }
-        }
-        // Visage : eclairage en sphere et pas d'ombres portees (les meches y feraient des taches dures),
-        // comme sur un autre visage deja regle. En quittant cette partie, le material retrouve un eclairage normal.
-        if (mat.HasProperty("_FaceSphere"))
-        {
-            if (zone == FaceZone)
-            {
-                var face = others.FirstOrDefault(m => m != mat && GetOutlineZone(m) == FaceZone);
-                mat.SetFloat("_FaceSphere", face != null ? face.GetFloat("_FaceSphere") : 1f);
-                mat.SetFloat("_ReceiveShadowStrength", face != null ? face.GetFloat("_ReceiveShadowStrength") : 0f);
-            }
-            else if (wasFace)
-            {
-                mat.SetFloat("_FaceSphere", 0f);
-                mat.SetFloat("_ReceiveShadowStrength", 1f);
-            }
-        }
-        EditorUtility.SetDirty(mat);
-        SceneView.RepaintAll();
-    }
-
-    // Sous-maillages des objets selectionnes qui utilisent ces materials de visage (ou leur variante sans contour :
-    // yeux...), regroupes par fichier modele. "onlyMissing" : seulement ceux dont l'eclairage n'est pas encore calcule.
-    private Dictionary<string, List<string>> CollectFaceParts(IEnumerable<Material> faceMats, bool onlyMissing, out bool notModel)
-    {
-        var mats = new HashSet<Material>(faceMats);
-        var byModel = new Dictionary<string, List<string>>();
-        notModel = false;
-        foreach (var r in GetSelectedRenderers())
-        {
-            if (r == null) continue;
-            var shared = r.sharedMaterials;
-            Mesh mesh = r is SkinnedMeshRenderer skinned ? skinned.sharedMesh
-                : r.TryGetComponent<MeshFilter>(out var filter) ? filter.sharedMesh : null;
-            if (mesh == null) continue;
-            string path = null;
-            for (int i = 0; i < shared.Length && i < mesh.subMeshCount; i++)
-            {
-                var m = shared[i];
-                if (m == null || !(mats.Contains(m) || (IsNoOutlineVariant(m) && m.parent != null && mats.Contains(m.parent)))) continue;
-                if (path == null) path = AssetDatabase.GetAssetPath(mesh);
-                // Maillage cree par script ou enregistre a part (.asset) : pas d'import, donc pas de calcul possible
-                if (string.IsNullOrEmpty(path) || !(AssetImporter.GetAtPath(path) is ModelImporter)) { notModel = true; break; }
-                string part = ToonFaceNormals.PartName(mesh, i);
-                if (onlyMissing && ToonFaceNormals.IsMarked(path, part)) continue;
-                if (!byModel.TryGetValue(path, out var parts)) byModel[path] = parts = new List<string>();
-                if (!parts.Contains(part)) parts.Add(part);
-            }
-        }
-        return byModel;
-    }
-
-    // Reimporte les modeles apres le dessin de la fenetre (un import pendant OnGUI casserait la mise en page)
-    private static void SetFaceMarks(Dictionary<string, List<string>> byModel, bool marked)
-    {
-        if (byModel.Count == 0) return;
-        EditorApplication.delayCall += () =>
-        {
-            foreach (var pair in byModel)
-                ToonFaceNormals.SetMarked(pair.Key, pair.Value, marked);
-            SceneView.RepaintAll();
-        };
-    }
-
-    private void DrawFaceStatus(List<Material> faces)
-    {
-        var missing = CollectFaceParts(faces, true, out bool notModel);
-        if (notModel)
-            EditorGUILayout.HelpBox("Visage : un des objets n'a pas de fichier modele (FBX...) : il garde son eclairage selon le relief.", MessageType.Info);
-        if (missing.Count == 0) return;
-        EditorGUILayout.HelpBox("Visage : l'eclairage en sphere n'est pas encore calcule pour ce modele (calcul a l'import, " +
-            "le fichier du modele n'est pas modifie).", MessageType.Warning);
-        if (GUILayout.Button("Calculer l'eclairage du visage"))
-            SetFaceMarks(missing, true);
-    }
-
-
-    // Masque peau : les pixels qui ont la "chaleur" (rouge - bleu, vert - bleu) de la peau et sont assez clairs.
-    // La teinte de reference est la mediane des pixels clairs et chauds de la texture elle-meme.
-    public static Texture2D CreateSkinMask(Texture2D source, string folder)
-    {
-        if (source == null) return null;
-        int w = source.width, h = source.height;
-        var rt = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
-        Graphics.Blit(source, rt);
-        var previous = RenderTexture.active;
-        RenderTexture.active = rt;
-        var readable = new Texture2D(w, h, TextureFormat.RGBA32, false, false);
-        readable.ReadPixels(new Rect(0, 0, w, h), 0, 0);
-        RenderTexture.active = previous;
-        RenderTexture.ReleaseTemporary(rt);
-        var pixels = readable.GetPixels();
-        DestroyImmediate(readable);
-
-        // Teinte de reference : un pixel sur 16 suffit (une texture 4096 en a 16 millions a trier sinon)
-        var warm = new List<Color>();
-        for (int i = 0; i < pixels.Length; i += 16)
-        {
-            var c = pixels[i];
-            if (c.r > 0.75f && c.r - c.b > 0.08f && c.r - c.b < 0.35f) warm.Add(c);
-        }
-        if (warm.Count == 0)
-        {
-            EditorUtility.DisplayDialog("Masque peau", "Aucune couleur de peau trouvee dans '" + source.name + "'.", "OK");
-            return null;
-        }
-        float Median(IEnumerable<float> values) { var sorted = values.OrderBy(v => v).ToList(); return sorted[sorted.Count / 2]; }
-        var tone = new Color(Median(warm.Select(c => c.r)), Median(warm.Select(c => c.g)), Median(warm.Select(c => c.b)));
-        float toneWarm = tone.r - tone.b, toneGreen = tone.g - tone.b, toneLum = (tone.r + tone.g + tone.b) / 3f;
-
-        var mask = new Color[pixels.Length];
-        for (int i = 0; i < pixels.Length; i++)
-        {
-            var c = pixels[i];
-            float dw = (c.r - c.b) - toneWarm, dg = (c.g - c.b) - toneGreen;
-            float hue = Mathf.Sqrt(dw * dw + 2f * dg * dg);
-            float darker = toneLum - (c.r + c.g + c.b) / 3f;
-            float s = (1f - Smooth(0.05f, 0.1f, hue)) * (1f - Smooth(0.15f, 0.3f, darker));
-            mask[i] = new Color(s, s, s, 1f);
-        }
-
-        string path = folder + "/MasquePeau_" + source.name + ".png";
-        EnsureFolderExists(folder);
-        var tex = new Texture2D(w, h, TextureFormat.RGB24, false);
-        tex.SetPixels(mask);
-        tex.Apply();
-        File.WriteAllBytes(path, tex.EncodeToPNG());
-        DestroyImmediate(tex);
-
-        AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
-        var importer = (TextureImporter)AssetImporter.GetAtPath(path);
-        importer.sRGBTexture = false; // un masque, pas une couleur
-        importer.SaveAndReimport();
-        return AssetDatabase.LoadAssetAtPath<Texture2D>(path);
-    }
-
-    // smoothstep du HLSL (Mathf.SmoothStep n'est pas la meme fonction)
-    private static float Smooth(float edge0, float edge1, float x)
-    {
-        float t = Mathf.Clamp01((x - edge0) / (edge1 - edge0));
-        return t * t * (3f - 2f * t);
-    }
-
-    // Objets sans contour (yeux, reflets des yeux...) : l'objet recoit une variante de son material
-    // ("<nom>_SansContour") qui suit tous les autres reglages du material d'origine.
-    private void DrawNoOutlineObjects()
-    {
-        var renderers = Selection.gameObjects.Select(go => go.GetComponent<Renderer>()).Where(r => r != null).ToList();
-        if (renderers.Count == 0) return;
-        bool anyCut = renderers.Any(r => r.sharedMaterials.Any(m => m != null && IsNoOutlineVariant(m)));
-        bool anyOutlined = renderers.Any(r => r.sharedMaterials.Any(m => m != null && !IsNoOutlineVariant(m)
-            && m.HasProperty("_Outline") && m.GetFloat("_Outline") > 0.5f));
-        if (!anyCut && !anyOutlined) return;
-
-        EditorGUILayout.Space();
-        EditorGUILayout.LabelField("Objets sans contour (yeux, sourcils...)", EditorStyles.miniBoldLabel);
-        EditorGUILayout.BeginHorizontal();
-        if (anyOutlined && GUILayout.Button(new GUIContent("Couper sur " + renderers.Count + " objet(s) selectionne(s)",
-            "Selectionner seulement les objets concernes (ex. les iris) dans la Hierarchy.")))
-            SetObjectsOutline(renderers, false);
-        if (anyCut && GUILayout.Button("Remettre le contour"))
-            SetObjectsOutline(renderers, true);
-        EditorGUILayout.EndHorizontal();
-    }
-
-    private void SetObjectsOutline(List<Renderer> renderers, bool outlined)
-    {
-        foreach (var r in renderers)
-        {
-            var materials = r.sharedMaterials;
-            bool changed = false;
-            for (int i = 0; i < materials.Length; i++)
-            {
-                var mat = materials[i];
-                if (mat == null) continue;
-                Material replacement = null;
-                if (outlined && IsNoOutlineVariant(mat))
-                    replacement = mat.parent;
-                else if (!outlined && !IsNoOutlineVariant(mat) && mat.HasProperty("_Outline"))
-                    replacement = GetOrCreateNoOutlineVariant(mat);
-                if (replacement == null) continue;
-                materials[i] = replacement;
-                changed = true;
-            }
-            if (!changed) continue;
-            Undo.RecordObject(r, outlined ? "Remettre le contour" : "Couper le contour");
-            r.sharedMaterials = materials;
-            PrefabUtility.RecordPrefabInstancePropertyModifications(r);
-        }
-        sceneDataDirty = true;
-        SceneView.RepaintAll();
-    }
-
-    public static Material GetOrCreateNoOutlineVariant(Material mat)
-    {
-        string matPath = AssetDatabase.GetAssetPath(mat);
-        // Material cree par script (pas de fichier) ou range dans un package (lecture seule) : pas de variante possible
-        if (string.IsNullOrEmpty(matPath) || !matPath.StartsWith("Assets"))
-        {
-            EditorUtility.DisplayDialog("Couper le contour", "Le material '" + mat.name + "' n'est pas un fichier du dossier Assets : " +
-                "enregistre-le d'abord dans le projet (ou convertis-le).", "OK");
-            return null;
-        }
-        // Material range dans un modele (.fbx, .glb) : la variante va dans le dossier du modele
-        string folder = Path.GetDirectoryName(matPath).Replace('\\', '/');
-        string path = folder + "/" + mat.name + NoOutlineSuffix + ".mat";
-        var variant = AssetDatabase.LoadAssetAtPath<Material>(path);
-        if (variant != null) return variant;
-
-        variant = new Material(mat);
-        AssetDatabase.CreateAsset(variant, path);
-        variant.parent = mat;
-        variant.SetFloat("_Outline", 0f);
-        variant.SetShaderPassEnabled(ToonOutlineDrawer.PassLightMode, false);
-        EditorUtility.SetDirty(variant);
-        AssetDatabase.SaveAssetIfDirty(variant);
-        return variant;
-    }
-
-    // Normales lissees : bouchent les trous du contour aux aretes vives (calculees a l'import du modele)
-    private void DrawOutlineNormalsButton()
-    {
-        var models = new HashSet<string>();
-        foreach (var go in Selection.gameObjects)
-        {
-            foreach (var r in go.GetComponentsInChildren<Renderer>(true))
-            {
-                Mesh mesh = r is SkinnedMeshRenderer skinned ? skinned.sharedMesh
-                    : r.TryGetComponent<MeshFilter>(out var filter) ? filter.sharedMesh : null;
-                string path = mesh != null ? AssetDatabase.GetAssetPath(mesh) : null;
-                if (!string.IsNullOrEmpty(path) && AssetImporter.GetAtPath(path) is ModelImporter)
-                    models.Add(path);
-            }
-        }
-        if (models.Count == 0) return;
-
-        bool allMarked = models.All(ToonOutlineNormals.IsMarked);
-        EditorGUILayout.HelpBox(allMarked
-            ? "Normales lissees actives sur le modele : le contour reste ferme aux aretes vives."
-            : "Si le contour a des trous aux aretes vives (coutures, accessoires), lisser les normales du modele. " +
-              "Le fichier du modele n'est pas modifie : c'est calcule a l'import.", MessageType.None);
-        if (GUILayout.Button(allMarked ? "Retirer les normales lissees" : "Lisser les normales du contour"))
-        {
-            foreach (string path in models)
-                ToonOutlineNormals.SetMarked(path, !allMarked);
-            SceneView.RepaintAll();
-            GUIUtility.ExitGUI(); // le modele vient d'etre reimporte : la mise en page de cette image ne correspond plus
-        }
-    }
-
     // Les proprietes avec [Toggle] / [KeywordEnum] dans le shader pilotent un mot-cle : apres avoir change
     // la valeur, ApplyMaterialPropertyDrawers active/desactive le mot-cle correspondant (comme l'Inspector).
     private void DrawToggle(List<Material> targets, Material reference, string property, string label)
@@ -1316,7 +817,8 @@ public class ShaderToolsWindow : EditorWindow
     {
         EditorGUI.showMixedValue = Mixed(targets, "_RampMap", m => m.GetTexture("_RampMap"));
         EditorGUI.BeginChangeCheck();
-        var newValue = (Texture2D)EditorGUILayout.ObjectField("Ramp / atlas (onglet Ramps)", reference.GetTexture("_RampMap"), typeof(Texture2D), false);
+        var newValue = (Texture2D)EditorGUILayout.ObjectField(new GUIContent("Ramp / atlas", "Texture de dégradé créée avec « Créer ou retoucher une ramp », plus bas"),
+            reference.GetTexture("_RampMap"), typeof(Texture2D), false);
         EditorGUI.showMixedValue = false;
         if (EditorGUI.EndChangeCheck())
         {
@@ -1378,6 +880,8 @@ public class ShaderToolsWindow : EditorWindow
         public Color specularColor;
         public float specularSize;
         public float specularSoftness;
+        // Version decor : douceur des ombres portees (meubles sur les murs, fenetres sur le sol)
+        public float decorCastShadowSoftness;
     }
 
     private static readonly ToonPreset[] ToonPresets =
@@ -1393,7 +897,8 @@ public class ShaderToolsWindow : EditorWindow
             shadowSaturation = 0.35f,
             threshold = 0.5f, smoothness = 0.04f, ambient = 0.15f,
             rimMode = 2, rimColor = new Color(1f, 0.97f, 0.9f), rimWidth = 0.25f, rimSoftness = 0.05f, rimAlign = 0.9f, rimTint = 0.6f, rimDepthThreshold = 0.15f,
-            specularColor = new Color(0.35f, 0.35f, 0.35f), specularSize = 0.03f, specularSoftness = 0.02f
+            specularColor = new Color(0.35f, 0.35f, 0.35f), specularSize = 0.03f, specularSoftness = 0.02f,
+            decorCastShadowSoftness = 0.7f
         },
         new ToonPreset
         {
@@ -1406,7 +911,8 @@ public class ShaderToolsWindow : EditorWindow
             shadowSaturation = 0.25f,
             threshold = 0.5f, smoothness = 0.01f, ambient = 0.1f,
             rimMode = 2, rimColor = new Color(1.3f, 1.3f, 1.3f), rimWidth = 0.4f, rimSoftness = 0.02f, rimAlign = 0.8f, rimTint = 0.2f, rimDepthThreshold = 0.15f,
-            specularColor = new Color(0.6f, 0.6f, 0.6f), specularSize = 0.04f, specularSoftness = 0.005f
+            specularColor = new Color(0.6f, 0.6f, 0.6f), specularSize = 0.04f, specularSoftness = 0.005f,
+            decorCastShadowSoftness = 0.3f
         },
         new ToonPreset
         {
@@ -1415,11 +921,10 @@ public class ShaderToolsWindow : EditorWindow
             rampName = null,
             threshold = 0.5f, smoothness = 0.05f, ambient = 0.1f,
             rimMode = 0,
-            specularColor = new Color(0.35f, 0.35f, 0.35f), specularSize = 0.03f, specularSoftness = 0.02f
+            specularColor = new Color(0.35f, 0.35f, 0.35f), specularSize = 0.03f, specularSoftness = 0.02f,
+            decorCastShadowSoftness = 0.5f
         },
     };
-
-    [SerializeField] private bool presetForDecor;
 
     // Point d'entree scriptable (ex: depuis un autre outil ou un script d'automatisation)
     public static void ApplyToonPreset(List<Material> mats, int presetIndex, bool decor = false)
@@ -1446,7 +951,8 @@ public class ShaderToolsWindow : EditorWindow
         {
             Undo.RecordObject(mat, "Prereglage " + preset.label);
             mat.SetFloat("_UseRamp", ramp != null ? 1f : 0f);
-            if (ramp != null)
+            // Un atlas de matieres (une ligne par material) est garde : changer de style ne defait pas ce travail
+            if (ramp != null && ReadAtlasData(mat.GetTexture("_RampMap")) == null)
             {
                 mat.SetTexture("_RampMap", ramp);
                 ApplyRampLayout(mat, ramp);
@@ -1455,6 +961,8 @@ public class ShaderToolsWindow : EditorWindow
             mat.SetFloat("_ShadowThreshold", preset.threshold);
             mat.SetFloat("_ShadowSmoothness", preset.smoothness);
             mat.SetFloat("_AmbientStrength", preset.ambient);
+            if (mat.HasProperty("_CastShadowSoftness"))
+                mat.SetFloat("_CastShadowSoftness", decor ? preset.decorCastShadowSoftness : 0f);
             // Version decor : lisere coupe, mais ses reglages restent prets si on le reactive a la main
             mat.SetFloat("_Rim", decor ? 0f : preset.rimMode);
             if (preset.rimMode > 0)
@@ -1672,7 +1180,7 @@ public class ShaderToolsWindow : EditorWindow
             "1. Laisse « ToonAdvanced » comme shader (le shader principal pour le décor).\n" +
             "2. Coche les materials à convertir, ou « Tout sélectionner ».\n" +
             "3. Clique sur « Convertir la sélection ». Les originaux ne sont pas modifiés, l'onglet Historique permet de revenir en arrière.\n" +
-            "Ensuite, règle le style dans l'onglet 2.");
+            "Ensuite, règle le décor dans l'onglet « 2 Décor », et les personnages dans « Personnages ».");
 
         EditorGUILayout.BeginHorizontal();
         EditorGUI.BeginChangeCheck();
@@ -2431,7 +1939,7 @@ public class ShaderToolsWindow : EditorWindow
     }
 
     // =====================================================================
-    // Onglet Ramps : generateur de ramp (texture degrade lue par Custom/ToonAdvanced)
+    // Generateur de ramp (texture degrade lue par Custom/ToonAdvanced), en bas des onglets Décor et Personnages.
     // Gauche = cote a l'ombre, droite = cote eclaire, milieu = limite ombre/lumiere.
     // Le degrade est memorise dans le fichier importe : on peut recharger une ramp pour la retoucher.
     // =====================================================================
@@ -2464,14 +1972,15 @@ public class ShaderToolsWindow : EditorWindow
         return g;
     }
 
-    private void DrawRampTab()
+    // Texte de la section du générateur (onglets Décor et Personnages)
+    private const string RampGeneratorSummary = "Le dégradé qui donne la couleur des ombres (une « ramp ») : gauche = côté à l'ombre, " +
+        "droite = côté éclairé, plusieurs couleurs = plusieurs bandes. Les styles de base en ont déjà : c'est facultatif.";
+
+    // targets : les materials de l'onglet qui recevront la ramp (« Générer et appliquer à la sélection »)
+    private void DrawRampGenerator(List<Material> targets)
     {
         if (rampGradient == null)
             rampGradient = MakeGradient(ToonPresets[0].rampColors, ToonPresets[0].rampTimes, false);
-
-        TabHelp("Pour aller plus loin : crée les dégradés qui donnent la couleur des ombres (une « ramp »).\n" +
-            "Gauche = côté à l'ombre, droite = côté éclairé. Plusieurs couleurs = plusieurs bandes d'ombre.\n" +
-            "Les styles de base de l'onglet 2 utilisent déjà des ramps prêtes : cet onglet est facultatif.");
 
         EditorGUI.BeginChangeCheck();
         rampToLoad = (Texture2D)EditorGUILayout.ObjectField(new GUIContent("Retoucher", "Glisser une ramp ou un atlas créé par cet outil pour modifier ses dégradés"), rampToLoad, typeof(Texture2D), false);
@@ -2481,11 +1990,11 @@ public class ShaderToolsWindow : EditorWindow
         rampMode = GUILayout.Toolbar(rampMode, new[] { "Ramp simple", "Atlas jour / nuit" });
         EditorGUILayout.Space();
 
-        if (rampMode == 0) DrawSingleRampSection();
-        else DrawRampAtlasSection();
+        if (rampMode == 0) DrawSingleRampSection(targets);
+        else DrawRampAtlasSection(targets);
     }
 
-    private void DrawSingleRampSection()
+    private void DrawSingleRampSection(List<Material> toonMats)
     {
         EditorGUILayout.LabelField("Partir d'un modèle", EditorStyles.miniBoldLabel);
         EditorGUILayout.BeginHorizontal();
@@ -2521,7 +2030,6 @@ public class ShaderToolsWindow : EditorWindow
 
         EditorGUILayout.Space();
         string path = RampOutputPath(rampName, out bool exists, out bool foreign);
-        var toonMats = GetCompatibleMaterials().Where(m => m.shader.name == ShaderToon).ToList();
 
         using (new EditorGUI.DisabledScope(path == null))
         {
@@ -2601,7 +2109,7 @@ public class ShaderToolsWindow : EditorWindow
         if (lastRampLost.Count > 0)
             EditorUtility.DisplayDialog("Ramp mise à jour",
                 lastRampLost.Count + " material(s) utilisaient une ligne qui n'existe plus : ils passent sur la première ligne. " +
-                "Choisis-leur une ligne dans l'onglet 2 Régler (section Ombres).\n\n" +
+                "Choisis-leur une ligne : onglet « 2 Décor » (section Matières) ou « Personnages » (section Ombres).\n\n" +
                 string.Join("\n", lastRampLost.Take(15).Select(m => m.name)) + (lastRampLost.Count > 15 ? "\n..." : ""), "OK");
         else if (applied > 0)
             ShowNotification(new GUIContent("Appliquée à " + applied + " material(s)"));
@@ -2727,10 +2235,11 @@ public class ShaderToolsWindow : EditorWindow
         };
     }
 
-    private void DrawRampAtlasSection()
+    private void DrawRampAtlasSection(List<Material> toonMats)
     {
         EditorGUILayout.HelpBox(
-            "Une ligne par type de matière (décor, tissu, métal...). Chaque material choisit sa ligne dans l'onglet 2 Régler (section Ombres). " +
+            "Une ligne par matière (bois, pierre, tissu... ou peau, cheveux pour un personnage). Chaque material choisit sa ligne : " +
+            "section « Matières » de l'onglet Décor, ou « Ombres » de l'onglet Personnages. " +
             "Les lignes de nuit servent quand la scène passe à la nuit (onglet 4 Jour / Nuit).",
             MessageType.None);
 
@@ -2782,7 +2291,6 @@ public class ShaderToolsWindow : EditorWindow
         rampFolder = EditorGUILayout.TextField("Dossier de sortie", rampFolder);
 
         string path = RampOutputPath(atlasName, out bool exists, out bool foreign);
-        var toonMats = GetCompatibleMaterials().Where(m => m.shader.name == ShaderToon).ToList();
 
         using (new EditorGUI.DisabledScope(path == null))
         {

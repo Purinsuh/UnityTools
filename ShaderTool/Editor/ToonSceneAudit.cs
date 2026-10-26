@@ -354,7 +354,7 @@ public static class ToonSceneAudit
             severity = Severity.Advice,
             title = "Émissif qui ne brille pas",
             explanation = "Le bloom de la scène ne fait briller que ce qui dépasse " + threshold.ToString("0.0") + ". L'émissif de ces objets est en dessous : ils sont colorés mais sans halo. " +
-                          "Monte l'intensité de leur couleur émissive (onglet « 2 Régler », section Lumières et émissif).",
+                          "Monte l'intensité de leur couleur émissive (onglet « 2 Décor » ou « Personnages », section Lumières et émissif).",
             objects = gos
         });
     }
@@ -520,7 +520,7 @@ public static class ToonSceneAudit
             severity = Severity.Error,
             title = "Ombres effacées (ramp manquante)",
             explanation = "Ces materials utilisent une ramp, mais sa texture manque (supprimée ?) : ils n'ont plus d'ombre. " +
-                          "Corriger repasse leurs ombres en 2 tons ; tu peux leur redonner une ramp dans l'onglet « 2 Régler » (section Ombres).",
+                          "Corriger repasse leurs ombres en 2 tons ; tu peux leur redonner une ramp dans l'onglet « 2 Décor » (section Matières) ou « Personnages » (section Ombres).",
             objects = renderers.Where(r => r.sharedMaterials.Any(mats.Contains)).Select(r => (Object)r.gameObject).ToList(),
             fixLabel = "Ombres en 2 tons",
             fix = () => SetOnMaterials(mats, "_UseRamp", 0f)
