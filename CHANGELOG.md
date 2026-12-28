@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.11.0
+
+- **Historique** : nouveau bouton « Revenir au material du prefab ». Il remet sur les objets sélectionnés dans la scène les materials de leur prefab ou de leur modèle, même s'ils n'ont pas de ligne dans l'historique (scène dupliquée, material posé à la main ou par un script). Le nombre d'objets concernés est affiché, Ctrl+Z remet les materials et les lignes. Les objets qui ne viennent pas d'un prefab ou d'un modèle ne sont pas touchés.
+
 ## 1.10.0
 
 - **Nouveaux onglets** : la première rangée suit le travail sur le décor (« 1 Convertir », « 2 Décor », « 3 Atmosphère », « 4 Jour / Nuit »), la deuxième a « Personnages », « Historique », « Vérifier la scène » et « Préparer le projet ».

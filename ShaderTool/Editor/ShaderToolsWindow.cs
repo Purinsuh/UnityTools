@@ -105,6 +105,7 @@ public partial class ShaderToolsWindow : EditorWindow
         selectedRenderersCache = null;
         selectedMaterialsCache = null;
         skinnedMaterialsCache = null;
+        prefabRevertCache = null;
     }
 
     private void OnGUI()
@@ -1743,13 +1744,17 @@ public partial class ShaderToolsWindow : EditorWindow
     {
         TabHelp("Permet de revenir aux materials d'origine des objets convertis, même après avoir fermé Unity " +
             "(Ctrl+Z, lui, est perdu à la fermeture). Fonctionne aussi sur les prefabs.\n" +
-            "Coche les objets puis « Revenir au material d'origine ».");
+            "Coche les objets puis « Revenir au material d'origine ».\n" +
+            "Objet absent de la liste (scène dupliquée, material posé à la main) : sélectionne-le dans la scène, puis " +
+            "« Revenir au material du prefab ».");
 
         if (GUILayout.Button("Rafraîchir l'historique"))
         {
             historyDirty = true;
             Repaint();
         }
+
+        DrawPrefabRevert();
 
         EditorGUILayout.Space();
 
@@ -1838,6 +1843,96 @@ public partial class ShaderToolsWindow : EditorWindow
             RevertSelectedHistory();
         }
         EditorGUI.EndDisabledGroup();
+    }
+
+    // Objets selectionnes dont un material differe de celui de leur prefab ou modele (null : a recalculer)
+    private List<Renderer> prefabRevertCache;
+
+    // Retour sans l'historique : le prefab (ou le modele importe) connait toujours ses materials de depart
+    private void DrawPrefabRevert()
+    {
+        var selected = GetSelectedRenderers();
+        prefabRevertCache ??= selected.Where(DiffersFromPrefab).ToList();
+        int count = prefabRevertCache.Count;
+
+        using (new EditorGUI.DisabledScope(count == 0 || EditorApplication.isPlaying))
+        {
+            if (GUILayout.Button(new GUIContent("Revenir au material du prefab (" + count + ")",
+                "Remet sur les objets sélectionnés dans la scène les materials de leur prefab ou de leur modèle, même s'ils ne sont pas dans l'historique")))
+            {
+                int reverted = RevertToPrefabMaterials(prefabRevertCache);
+                EditorUtility.DisplayDialog("Retour terminé", reverted + " objet(s) revenu(s) au material de leur prefab.\n\n" +
+                    "Pense à enregistrer la scène (Ctrl+S). Ctrl+Z pour annuler.", "OK");
+                MarkSceneDataDirty();
+                GUIUtility.ExitGUI();
+            }
+        }
+
+        if (count == 0)
+            EditorGUILayout.LabelField(selected.Count == 0
+                ? "Sélectionne d'abord un objet dans la scène."
+                : "La sélection a déjà les materials de son prefab, ou ne vient pas d'un prefab.", EditorStyles.miniLabel);
+    }
+
+    // Materials du prefab ou du modele, null si l'objet n'en vient pas (ou si c'est un fichier du projet, pas un objet de scene)
+    private static Material[] PrefabMaterials(Renderer r)
+    {
+        if (r == null || EditorUtility.IsPersistent(r)) return null;
+        var source = PrefabUtility.GetCorrespondingObjectFromSource(r);
+        return source != null ? source.sharedMaterials : null;
+    }
+
+    // Emplacement a remettre : le prefab y a un material (un vide laisserait l'objet en rose), different de l'actuel
+    private static bool SlotDiffers(Material[] current, Material[] source, int i) => source[i] != null && current[i] != source[i];
+
+    public static bool DiffersFromPrefab(Renderer r)
+    {
+        var source = PrefabMaterials(r);
+        if (source == null) return false;
+        var current = r.sharedMaterials;
+        for (int i = 0; i < Mathf.Min(current.Length, source.Length); i++)
+            if (SlotDiffers(current, source, i)) return true;
+        return false;
+    }
+
+    public static int RevertToPrefabMaterials(List<Renderer> renderers)
+    {
+        // Meme groupe d'annulation que l'historique : Ctrl+Z remet les materials et les lignes
+        const string undoName = "Revenir au material du prefab";
+        Undo.IncrementCurrentGroup();
+        Undo.SetCurrentGroupName(undoName);
+        int undoGroup = Undo.GetCurrentGroup();
+        var history = AssetDatabase.LoadAssetAtPath<MaterialConversionHistory>(HistoryAssetPath);
+        if (history != null) Undo.RecordObject(history, undoName);
+
+        int reverted = 0, forgotten = 0;
+        foreach (var r in renderers)
+        {
+            if (!DiffersFromPrefab(r)) continue;
+            var source = PrefabMaterials(r);
+            var mats = r.sharedMaterials;
+            string globalId = GlobalObjectId.GetGlobalObjectIdSlow(r).ToString();
+
+            Undo.RecordObject(r, undoName);
+            for (int i = 0; i < Mathf.Min(mats.Length, source.Length); i++)
+            {
+                if (!SlotDiffers(mats, source, i)) continue;
+                mats[i] = source[i];
+                if (history != null)
+                {
+                    int slot = i;
+                    forgotten += history.entries.RemoveAll(e => e.globalId == globalId && e.slotIndex == slot);
+                }
+            }
+            r.sharedMaterials = mats;
+            EditorUtility.SetDirty(r);
+            PrefabUtility.RecordPrefabInstancePropertyModifications(r);
+            reverted++;
+        }
+
+        if (forgotten > 0) SaveHistory(history);
+        Undo.CollapseUndoOperations(undoGroup);
+        return reverted;
     }
 
     // Retourne true si on a clique sur "Oublier"
